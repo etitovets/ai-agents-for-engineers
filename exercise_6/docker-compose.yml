@@ -1,0 +1,27 @@
+services:
+  opencode:
+    build: .
+    working_dir: /workspace
+
+    ports:
+      - "4096:4096"
+
+    environment:
+      OPENCODE_SERVER_USERNAME: $OC_USER
+      OPENCODE_SERVER_PASSWORD: $OC_PASS
+      OPENCODE_API_KEY: $OC_TOKEN
+
+    volumes:
+      - ./repository:/workspace
+      - opencode-data:/Users/evgenijtitovec/.local/share/opencode
+      - ./opencode-config:/Users/evgenijtitovec/.config/opencode
+
+    command:
+      - serve
+      - --hostname
+      - 0.0.0.0
+      - --port
+      - "4096"
+
+volumes:
+  opencode-data:
