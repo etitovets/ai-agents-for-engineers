@@ -17,7 +17,6 @@ of scope for your task, add it here instead of fixing it in passing.
 | TD-09 | monitor | low |
 | TD-10 | worker | low |
 | TD-11 | docs / repo | low |
-| TD-12 | observability | medium |
 | TD-13 | worker / data | low |
 | TD-14 | worker / NER quality | medium |
 | TD-15 | worker / NER quality | low |
@@ -82,10 +81,6 @@ of scope for your task, add it here instead of fixing it in passing.
   not in the repo. `docker-compose.yml` requires `.env` (`env_file`), so the quickstart
   `cp .env.example .env` fails.
 - **Fix:** add `.env.example` and `.python-version`, drop the `.bak` mention.
-
-## TD-12 No metrics
-- **Impact:** throughput, per-feed failures and the reject rate are visible only in logs.
-- **Plan:** `docs/execution-plans/001-metrics.md`.
 
 ## TD-13 Article language and NER model are not stored
 - **Impact:** you cannot query news by language or tell which model produced the entities;

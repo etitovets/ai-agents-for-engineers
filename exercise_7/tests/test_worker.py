@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from urllib.request import urlopen
 
 import pytest
 from faststream.exceptions import RejectMessage
@@ -13,7 +14,13 @@ from pydantic import ValidationError
 from news_pipeline.schemas import NewsItem
 from news_pipeline.transport import news_queue
 from news_pipeline.worker import app as worker_app
+from news_pipeline.worker import metrics as worker_metrics
 from news_pipeline.worker.ner import NERProcessor, normalize_label
+
+
+def metric(name: str, **labels: str) -> float:
+    """Current value of a worker sample (module-level counters accumulate)."""
+    return worker_metrics.REGISTRY.get_sample_value(name, labels) or 0.0
 
 
 class FakeEntity:
@@ -53,15 +60,16 @@ class FakeNlp:
 
 
 class FakeRepo:
-    def __init__(self, error: Exception | None = None) -> None:
+    def __init__(self, error: Exception | None = None, inserted: bool = True) -> None:
         self.error = error
+        self.inserted = inserted
         self.calls: list[tuple[NewsItem, list]] = []
 
     async def insert_news_and_entities(self, item, entities) -> bool:
         self.calls.append((item, entities))
         if self.error:
             raise self.error
-        return True
+        return self.inserted
 
 
 MODELS = {"ru": "ru-fake", "en": "en-fake"}
@@ -284,6 +292,7 @@ async def test_subscriber_consumes_typed_message(worker_broker, news_item):
 async def test_subscriber_rejects_invalid_payload(worker_broker, monkeypatch):
     broker, repo = worker_broker
     rejected: list[str] = []
+    invalid_before = metric("worker_messages_total", outcome="invalid")
 
     async def record_reject(self, **kwargs):
         rejected.append(self.message_id)
@@ -296,3 +305,71 @@ async def test_subscriber_rejects_invalid_payload(worker_broker, monkeypatch):
     )
     assert rejected == ["bad-1"]
     assert repo.calls == []
+    assert metric("worker_messages_total", outcome="invalid") - invalid_before == 1
+
+
+async def test_metrics_count_stored_message(news_item):
+    stored_before = metric("worker_messages_total", outcome="stored")
+    ner_before = metric("worker_ner_duration_seconds_count")
+    db_before = metric("worker_db_duration_seconds_count")
+    entities_before = metric("worker_entities_per_news_count")
+
+    assert await worker_app.process_news(news_item, make_ner(), FakeRepo()) is True
+
+    assert metric("worker_messages_total", outcome="stored") - stored_before == 1
+    assert metric("worker_ner_duration_seconds_count") - ner_before == 1
+    assert metric("worker_db_duration_seconds_count") - db_before == 1
+    assert metric("worker_entities_per_news_count") - entities_before == 1
+    assert metric("worker_ner_model_total", model="ru-fake") > 0
+    assert metric("worker_ner_language_total", language="ru") > 0
+    assert metric("worker_messages_in_flight") == 0
+
+
+async def test_metrics_count_duplicate_message(news_item):
+    duplicate_before = metric("worker_messages_total", outcome="duplicate")
+    entities_before = metric("worker_entities_per_news_count")
+
+    assert await worker_app.process_news(news_item, make_ner(), FakeRepo(inserted=False)) is False
+
+    assert metric("worker_messages_total", outcome="duplicate") - duplicate_before == 1
+    assert metric("worker_entities_per_news_count") - entities_before == 0
+
+
+async def test_metrics_count_ner_error(news_item):
+    class BrokenNlp:
+        def __call__(self, text):
+            raise RuntimeError("model crashed")
+
+    ner_error_before = metric("worker_messages_total", outcome="ner_error")
+    db_before = metric("worker_db_duration_seconds_count")
+
+    with pytest.raises(RejectMessage):
+        await worker_app.process_news(news_item, make_ner(BrokenNlp()), FakeRepo())
+
+    assert metric("worker_messages_total", outcome="ner_error") - ner_error_before == 1
+    assert metric("worker_db_duration_seconds_count") - db_before == 0
+    assert metric("worker_messages_in_flight") == 0
+
+
+async def test_metrics_count_db_error(news_item):
+    db_error_before = metric("worker_messages_total", outcome="db_error")
+
+    with pytest.raises(ConnectionError):
+        await worker_app.process_news(news_item, make_ner(), FakeRepo(error=ConnectionError("db")))
+
+    assert metric("worker_messages_total", outcome="db_error") - db_error_before == 1
+    assert metric("worker_messages_in_flight") == 0
+
+
+def test_metrics_exporter_serves_metrics():
+    exporter = worker_metrics.start_exporter(0)
+    assert exporter is not None
+    server, _ = exporter
+    try:
+        port = server.server_address[1]
+        with urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+            body = response.read().decode()
+        assert response.status == 200
+        assert "worker_messages_total" in body
+    finally:
+        worker_metrics.stop_exporter(exporter)

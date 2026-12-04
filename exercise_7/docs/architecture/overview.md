@@ -35,7 +35,7 @@ and on demand via `POST /refresh`. All polls are serialized by one `asyncio.Lock
 | RabbitMQ | `news-rabbitmq` | `rabbitmq:3-management`, ports 5672/15672 | Durable queue, at-least-once delivery |
 | PostgreSQL | `news-postgres` | `postgres:16`, port 5432 | `news`, `entities`; schema from `db/init.sql` |
 | Monitor | `news-monitor` | FastAPI, uvicorn, FastStream `RabbitBroker`, httpx, feedparser, aiosqlite | Poll, dedup, publish, HTTP API on 8000 |
-| Worker | `news-worker` | FastStream, py3langid, spaCy `ru_core_news_sm` / `en_core_web_sm` / `xx_ent_wiki_sm`, asyncpg | Consume, detect language, NER, persist |
+| Worker | `news-worker` | FastStream, py3langid, spaCy `ru_core_news_sm` / `en_core_web_sm` / `xx_ent_wiki_sm`, asyncpg | Consume, detect language, NER, persist; metrics exporter on 9100 |
 
 The pipeline is language-agnostic: the monitor parses any RSS feed, and the worker picks
 an NER model per article. Details: `src/news_pipeline/worker/AGENTS.md`, "Multilingual NER".
@@ -48,6 +48,21 @@ news_pipeline/
   monitor/                              <- imports shared only
   worker/                               <- imports shared only
 ```
+
+## Observability
+
+Both services expose Prometheus metrics over HTTP via `prometheus-client`; each uses a private
+`CollectorRegistry` (single-process mode, no multiprocess collector).
+
+| Endpoint | Service | Port | Source |
+|----------|---------|------|--------|
+| `GET /metrics` | monitor | 8000 (`MONITOR_PORT`) | `src/news_pipeline/monitor/metrics.py` |
+| `GET /metrics` | worker | 9100 (`WORKER_METRICS_PORT`) | `src/news_pipeline/worker/metrics.py` |
+
+Key series: per-feed fetch outcomes/items/freshness and poll latency in the monitor;
+per-attempt outcomes (`stored`/`duplicate`/`invalid`/`ner_error`/`db_error`), NER/DB latency,
+entity counts and detected language/model in the worker. Labels are bounded; the worker never
+labels by message `source` or article link. Details: `docs/execution-plans/001-metrics.md`.
 
 ## Volumes
 

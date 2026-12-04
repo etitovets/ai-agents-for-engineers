@@ -54,6 +54,8 @@ services:
       context: .
       dockerfile: Dockerfile.worker
     container_name: news-worker
+    ports:
+      - "9100:9100"
     env_file:
       - .env
     depends_on:

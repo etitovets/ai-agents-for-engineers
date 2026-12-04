@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from news_pipeline.config import configure_logging, settings
 from news_pipeline.schemas import NewsItem
 from news_pipeline.transport import news_queue
+from news_pipeline.worker import metrics
 from news_pipeline.worker.ner import NERProcessor
 from news_pipeline.worker.repository import NewsRepository
 
@@ -41,6 +42,7 @@ class WorkerState:
     ner: Optional[NERProcessor] = None
     pool: Optional[asyncpg.Pool] = None
     repo: Optional[NewsRepository] = None
+    metrics_exporter: Optional[metrics.Exporter] = None
 
 
 state = WorkerState()
@@ -51,6 +53,7 @@ app = FastStream(broker)
 
 @app.on_startup
 async def startup() -> None:
+    state.metrics_exporter = metrics.start_exporter(settings.worker_metrics_port)
     ner = NERProcessor(
         settings.ner_model_map,
         settings.ner_fallback_model,
@@ -66,6 +69,8 @@ async def startup() -> None:
 
 @app.on_shutdown
 async def shutdown() -> None:
+    metrics.stop_exporter(state.metrics_exporter)
+    state.metrics_exporter = None
     if state.pool is not None:
         await state.pool.close()
         logger.info("PostgreSQL pool closed")
@@ -104,35 +109,51 @@ async def reject_invalid_payload(
     try:
         return await call_next(msg)
     except ValidationError as exc:
+        metrics.MESSAGES.labels(outcome="invalid").inc()
         logger.error("Rejecting invalid message message_id=%s: %s", msg.message_id, exc)
         raise RejectMessage() from exc
 
 
 async def process_news(item: NewsItem, ner: NERProcessor, repo: NewsRepository) -> bool:
+    metrics.IN_FLIGHT.inc()
     try:
-        result = await ner.extract(item.title, item.text)
-    except Exception as exc:
-        logger.exception("NER failed for link=%s; rejecting message", item.link)
-        raise RejectMessage() from exc
+        try:
+            with metrics.NER_DURATION.time():
+                result = await ner.extract(item.title, item.text)
+        except Exception as exc:
+            metrics.MESSAGES.labels(outcome="ner_error").inc()
+            logger.exception("NER failed for link=%s; rejecting message", item.link)
+            raise RejectMessage() from exc
 
-    try:
-        inserted = await repo.insert_news_and_entities(item, result.entities)
-    except Exception:
-        logger.exception("Database write failed for link=%s; will be redelivered", item.link)
-        raise
+        if result.model:
+            metrics.NER_MODEL.labels(model=result.model).inc()
+            metrics.NER_LANGUAGE.labels(language=result.language).inc()
 
-    if inserted:
-        logger.info(
-            "Stored link=%s source=%s language=%s model=%s entities=%d",
-            item.link,
-            item.source,
-            result.language,
-            result.model,
-            len(result.entities),
-        )
-    else:
-        logger.info("Duplicate link=%s ignored (idempotent replay)", item.link)
-    return inserted
+        try:
+            with metrics.DB_DURATION.time():
+                inserted = await repo.insert_news_and_entities(item, result.entities)
+        except Exception:
+            metrics.MESSAGES.labels(outcome="db_error").inc()
+            logger.exception("Database write failed for link=%s; will be redelivered", item.link)
+            raise
+
+        if inserted:
+            metrics.MESSAGES.labels(outcome="stored").inc()
+            metrics.ENTITIES.observe(len(result.entities))
+            logger.info(
+                "Stored link=%s source=%s language=%s model=%s entities=%d",
+                item.link,
+                item.source,
+                result.language,
+                result.model,
+                len(result.entities),
+            )
+        else:
+            metrics.MESSAGES.labels(outcome="duplicate").inc()
+            logger.info("Duplicate link=%s ignored (idempotent replay)", item.link)
+        return inserted
+    finally:
+        metrics.IN_FLIGHT.dec()
 
 
 @broker.subscriber(

@@ -70,6 +70,7 @@ class Settings(BaseSettings):
         return {lang.strip().lower(): model.strip() for lang, model in pairs if model.strip()}
 
     worker_max_retries: int = 3
+    worker_metrics_port: int = 9100
 
     # --- Shared ---
     startup_retry_attempts: int = 10

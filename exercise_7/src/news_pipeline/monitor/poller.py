@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import List
 
 import httpx
 from faststream.rabbit import RabbitBroker
 
+from news_pipeline.monitor import metrics
 from news_pipeline.monitor.dedup import SeenStore
 from news_pipeline.monitor.feeds import fetch_feed, iter_feed_urls, parse_feed
 from news_pipeline.monitor.publisher import declare_news_queue, publish_items
@@ -23,12 +25,26 @@ logger = logging.getLogger(__name__)
 
 
 async def _load_feed(client: httpx.AsyncClient, url: str, source: str) -> List[NewsItem]:
+    started = time.perf_counter()
     try:
         content = await fetch_feed(client, url)
-        return parse_feed(content, url, source)
     except Exception as exc:
+        metrics.FEED_FETCH.labels(source=source, outcome="fetch_error").inc()
         logger.error("Feed source=%s url=%s failed: %s", source, url, exc)
         return []
+    finally:
+        metrics.FEED_FETCH_DURATION.labels(source=source).observe(time.perf_counter() - started)
+
+    try:
+        items = parse_feed(content, url, source)
+    except Exception as exc:
+        metrics.FEED_FETCH.labels(source=source, outcome="parse_error").inc()
+        logger.error("Feed source=%s url=%s failed to parse: %s", source, url, exc)
+        return []
+
+    metrics.FEED_FETCH.labels(source=source, outcome="ok").inc()
+    metrics.LAST_FEED_SUCCESS.labels(source=source).set(time.time())
+    return items
 
 
 async def poll_all_feeds(
@@ -48,20 +64,31 @@ async def poll_all_feeds(
 
     total_published = 0
     for (_url, source), items in zip(feeds, results, strict=True):
+        metrics.FEED_ITEMS.labels(source=source, stage="parsed").inc(len(items))
         new_items: List[NewsItem] = []
         batch_links: set[str] = set()
+        skipped = 0
         for item in items:
             link = str(item.link)
             if link in batch_links or await seen_store.is_seen(source, link):
+                skipped += 1
                 continue
             batch_links.add(link)
             new_items.append(item)
+        metrics.FEED_ITEMS.labels(source=source, stage="skipped").inc(skipped)
+        metrics.FEED_ITEMS.labels(source=source, stage="new").inc(len(new_items))
 
         if not new_items:
+            metrics.FEED_ITEMS.labels(source=source, stage="published").inc(0)
+            metrics.FEED_ITEMS.labels(source=source, stage="publish_failed").inc(0)
             logger.info("Feed source=%s: no new items", source)
             continue
 
         confirmed = await publish_items(broker, new_items)
+        metrics.FEED_ITEMS.labels(source=source, stage="published").inc(len(confirmed))
+        metrics.FEED_ITEMS.labels(source=source, stage="publish_failed").inc(
+            len(new_items) - len(confirmed)
+        )
         for item in confirmed:
             try:
                 await seen_store.mark_seen(source, str(item.link))

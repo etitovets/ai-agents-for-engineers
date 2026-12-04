@@ -98,6 +98,7 @@ See `.env.example`. All settings have defaults in `news_pipeline/config.py`.
 | `LANG_DETECT_MIN_PROB` | `0.5` | Minimum detection probability to use a language-specific model |
 | `NER_MAX_CHARS` | `20000` | `title + "\n" + text` is truncated to this many characters before NER |
 | `WORKER_MAX_RETRIES` | `3` | Requeues per message for transient failures |
+| `WORKER_METRICS_PORT` | `9100` | Port of the worker Prometheus exporter |
 | `STARTUP_RETRY_ATTEMPTS` / `STARTUP_RETRY_DELAY_SECONDS` | `10` / `3` | Connection retries at startup |
 | `LOG_LEVEL` | `INFO` | Log level |
 
@@ -122,6 +123,54 @@ Default feeds: `https://ria.ru/export/rss2/archive/index.xml`, `https://tass.ru/
   - NER failure: **reject** (deterministic, so retrying cannot help; nothing is written);
   - database or other unexpected error: **nack with requeue**, up to `WORKER_MAX_RETRIES` times per Worker process, then **reject**. The counter is in memory, so a Worker restart resets it. No dead-letter queue is configured, so rejected messages are dropped after being logged.
 - Language detection and SpaCy inference run in `asyncio.to_thread`, so they do not block the event loop. All models are loaded once in the FastStream `on_startup` hook. An unknown language or a detection error uses the fallback model; it is never a reason to reject.
+
+## Metrics
+
+Both services expose Prometheus text metrics over HTTP:
+
+| Endpoint | Service | Port |
+|----------|---------|------|
+| `http://127.0.0.1:8000/metrics` | monitor | 8000 |
+| `http://127.0.0.1:9100/metrics` | worker | `WORKER_METRICS_PORT` (default 9100) |
+
+The monitor exposes per-feed health and throughput:
+
+- `monitor_feed_fetch_total{source,outcome}` — attempts, outcome `ok` / `fetch_error` / `parse_error`;
+- `monitor_feed_fetch_duration_seconds{source}` — feed download latency;
+- `monitor_feed_items_total{source,stage}` — `parsed` / `skipped` / `new` / `published` / `publish_failed`;
+- `monitor_last_feed_success_timestamp_seconds{source}` — freshness of each feed;
+- `monitor_polls_total{trigger,outcome}` and `monitor_poll_duration_seconds{trigger}` — `schedule` vs `refresh`;
+- `monitor_last_poll_timestamp_seconds`, `monitor_last_poll_new_items`.
+
+The worker exposes per-attempt processing outcomes and latency:
+
+- `worker_messages_total{outcome}` — `stored` / `duplicate` / `invalid` / `ner_error` / `db_error`;
+- `worker_ner_duration_seconds`, `worker_db_duration_seconds`, `worker_entities_per_news`;
+- `worker_ner_model_total{model}`, `worker_ner_language_total{language}`;
+- `worker_messages_in_flight`.
+
+Example scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: news-monitor
+    static_configs:
+      - targets: ["monitor:8000"]
+  - job_name: news-worker
+    static_configs:
+      - targets: ["worker:9100"]
+```
+
+Notes:
+
+- Counters are per **attempt**: a transient DB failure increments `outcome="db_error"` on every
+  redelivery, and the message may still be stored later.
+- Labels are bounded (feed sources, configured models, detector languages). Article links and
+  message sources are never used as labels.
+- Each container is a single process; Prometheus multiprocess mode is not used.
+- The endpoints are unauthenticated. The worker publishes `9100:9100` for local use; a fixed host
+  port conflicts with `docker compose --scale worker=N`, so drop the mapping when scaling.
+- Exporter bind failure is logged and does not stop ingestion.
 
 ## Database initialization
 
@@ -168,6 +217,29 @@ Docker Compose round-trip (`docker compose up --build -d`, live feeds reachable)
 - Invalid message `{"title": "broken"}` was rejected and the queue drained to 0 ready / 0 unacked.
 - After `docker compose restart monitor`, the startup poll published only 1 new article (dedup state survived the restart).
 - Scheduled poll: with no manual calls, the Monitor polled at 07:24:48 UTC, 300 s after the previous poll at 07:19:47, and published 17 new items (RIA 2, TASS 14, Kommersant 1). Queue afterwards: 0 ready / 0 unacked.
+
+### Metrics verification (2026-12-04, local)
+
+- `uv run ruff format --check .` -> 23 files already formatted.
+- `uv run ruff check .` -> All checks passed.
+- `uv run pytest -q` -> 64 passed, 2 skipped (DB tests without `TEST_DATABASE_URL`).
+- New tests cover monitor fetch/parse/publish counters, item stages, poll trigger, `/metrics`,
+  every worker outcome delta, and the worker exporter on an ephemeral port.
+- Docker Compose round-trip (`docker compose up --build -d`, live feeds, temporary local `.env`):
+  all four containers up; the startup poll published 720 items (RIA 93, TASS 98, Kommersant 492,
+  BBC 37) and the worker stored 720 news rows / 2831 entity rows.
+  - `:8000/metrics`: `monitor_feed_fetch_total{outcome="ok"}` = 1 for all four sources;
+    `monitor_feed_items_total{stage="published"}` matched each feed's item count;
+    `monitor_last_feed_success_timestamp_seconds` was within one poll interval.
+    `POST /refresh` returned `{"new_items":0}` and incremented `monitor_polls_total{trigger="refresh"}`.
+  - `:9100/metrics`: `worker_messages_total{outcome="stored"}` = 720; NER and DB histogram counts
+    = 720; model and language counters were populated.
+  - Invalid payload: `worker_messages_total{outcome="invalid"}` went 0 -> 1.
+  - Replay: `worker_messages_total{outcome="duplicate"}` went 0 -> 1 with DB counts unchanged
+    (720 news / 2831 entities).
+  - The stack was brought down with `docker compose down` (no `-v`); volumes were preserved.
+  - A temporary `.env` was required because `.env.example` is still missing (TD-11); it was removed
+    after verification.
 
 ## Troubleshooting history (fixed issues)
 

@@ -10,9 +10,10 @@ Must not import anything from `news_pipeline.monitor`.
 
 | File | Role |
 |------|------|
-| `app.py` | `RabbitBroker` + `FastStream` app. `on_startup`: build `NERProcessor` from settings and `load()` it in a thread, create asyncpg pool with retry, build `NewsRepository`. Middleware `reject_invalid_payload`. Subscriber `handle_news` -> `process_news` (logs `language` and `model`). |
+| `app.py` | `RabbitBroker` + `FastStream` app. `on_startup`: start the metrics exporter, build `NERProcessor` from settings and `load()` it in a thread, create asyncpg pool with retry, build `NewsRepository`. Middleware `reject_invalid_payload`. Subscriber `handle_news` -> `process_news` (logs `language` and `model`). |
 | `ner.py` | `make_langid_detector` (`py3langid`), `NERProcessor.detect` (errors -> `"und"`), `NERProcessor.choose_model` (lang -> model, else fallback), `normalize_label` (`LABEL_MAP`), `extract_sync` -> `NerResult(language, model, entities)`; `extract` wraps it in `asyncio.to_thread`. |
 | `repository.py` | `NewsRepository.insert_news_and_entities`: one transaction, `INSERT ... ON CONFLICT (link) DO NOTHING RETURNING id`, then `executemany` into `entities`. Returns `False` on replay. |
+| `metrics.py` | Prometheus registry + worker metrics (outcomes, in-flight, NER/DB duration, entities, language/model) and the HTTP exporter on `WORKER_METRICS_PORT` (9100). |
 
 ## Multilingual NER
 
@@ -59,6 +60,11 @@ How to add a language (e.g. German, `de_core_news_sm`):
 No DLQ: rejected messages are logged and dropped. The retry counter is in memory and keyed by
 `message_id` (`sha256(link)`, set by the monitor).
 
+`worker_messages_total{outcome}` counts **attempts**, not final messages: a transient DB error
+increments `db_error` on every redelivery. Instrumentation wraps the existing paths and must not
+change ack/reject/requeue behaviour. Labels are bounded (`outcome`, configured `model`, detector
+`language`); never label by link, title or the message `source`.
+
 ## Rules
 
 - Keep news row + entities in the same transaction; never write entities for a replayed link.
@@ -74,7 +80,8 @@ No DLQ: rejected messages are logged and dropped. The retry counter is in memory
     low confidence -> fallback), detector error -> fallback, label normalization, aggregation,
     whitespace, truncation, empty input;
   - real models (`importorskip`): ru, en and de -> `xx_ent_wiki_sm`;
-  - `process_news` ack paths and the subscriber via `TestRabbitBroker`.
+  - `process_news` ack paths and the subscriber via `TestRabbitBroker`;
+  - metric deltas for stored / duplicate / ner_error / db_error / invalid and the exporter endpoint.
 - `tests/test_repository.py` — `FakePool` unit tests; real Postgres tests run only with
   `TEST_DATABASE_URL` (replay idempotency, rollback on entity failure).
 

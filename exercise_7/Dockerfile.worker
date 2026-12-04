@@ -28,4 +28,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 RUN python -c "import spacy; [spacy.load(m) for m in ('ru_core_news_sm', 'en_core_web_sm', 'xx_ent_wiki_sm')]"
 
+EXPOSE 9100
+
 CMD ["faststream", "run", "news_pipeline.worker.app:app"]

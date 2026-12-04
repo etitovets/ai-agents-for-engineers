@@ -2,26 +2,31 @@
 
 Endpoints:
     GET  /health   -> {"status":"ok"}
+    GET  /metrics  -> Prometheus exposition (private registry)
     POST /refresh  -> polls all feeds, returns {"new_items": N}
 
 A background scheduler polls all feeds once at startup and then every
 POLL_INTERVAL_SECONDS (300s). A single asyncio.Lock makes polls single-flight:
 a /refresh that arrives during another poll waits for it to finish and then
 runs its own poll (which usually finds 0 new items). Manual refreshes never
-reset or disable the periodic schedule.
+reset or disable the periodic schedule. Polls are labelled by trigger
+("schedule" vs "refresh") in the Prometheus metrics.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager, suppress
 from typing import AsyncIterator, Dict
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from faststream.rabbit import RabbitBroker
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from news_pipeline.config import configure_logging, settings
+from news_pipeline.monitor import metrics
 from news_pipeline.monitor.dedup import SeenStore
 from news_pipeline.monitor.feeds import make_http_client
 from news_pipeline.monitor.poller import poll_all_feeds
@@ -31,15 +36,25 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 
-async def run_poll(app: FastAPI) -> int:
-    async with app.state.poll_lock:
-        return await poll_all_feeds(app.state.broker, app.state.seen_store, app.state.http)
+async def run_poll(app: FastAPI, trigger: str = "schedule") -> int:
+    started = time.perf_counter()
+    outcome = "error"
+    try:
+        async with app.state.poll_lock:
+            new_items = await poll_all_feeds(app.state.broker, app.state.seen_store, app.state.http)
+        outcome = "ok"
+        metrics.LAST_POLL.set(time.time())
+        metrics.LAST_POLL_NEW_ITEMS.set(new_items)
+        return new_items
+    finally:
+        metrics.POLL_DURATION.labels(trigger=trigger).observe(time.perf_counter() - started)
+        metrics.POLLS.labels(trigger=trigger, outcome=outcome).inc()
 
 
 async def _scheduler_loop(app: FastAPI) -> None:
     while True:
         try:
-            await run_poll(app)
+            await run_poll(app, "schedule")
         except Exception:
             logger.exception("Scheduled poll failed")
         await asyncio.sleep(settings.poll_interval_seconds)
@@ -96,6 +111,11 @@ async def health() -> Dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/metrics", include_in_schema=False)
+async def metrics_endpoint() -> Response:
+    return Response(generate_latest(metrics.REGISTRY), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.post("/refresh")
 async def refresh(request: Request) -> Dict[str, int]:
-    return {"new_items": await run_poll(request.app)}
+    return {"new_items": await run_poll(request.app, "refresh")}

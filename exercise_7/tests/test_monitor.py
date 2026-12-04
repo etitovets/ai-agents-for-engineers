@@ -16,7 +16,8 @@ from faststream.rabbit import RabbitBroker, TestRabbitBroker
 
 from news_pipeline.config import settings
 from news_pipeline.monitor import app as monitor_app
-from news_pipeline.monitor import publisher
+from news_pipeline.monitor import metrics as monitor_metrics
+from news_pipeline.monitor import poller, publisher
 from news_pipeline.monitor.dedup import SeenStore
 from news_pipeline.monitor.poller import poll_all_feeds
 from news_pipeline.schemas import NewsItem
@@ -28,6 +29,11 @@ FEEDS = {
     "https://tass.test/rss": single_item_rss("Новость ТАСС", "https://tass.test/1.html"),
     "https://kommersant.test/rss": single_item_rss("Новость Ъ", "https://kommersant.test/1.html"),
 }
+
+
+def metric(name: str, **labels: str) -> float:
+    """Current value of a monitor sample (module-level counters accumulate)."""
+    return monitor_metrics.REGISTRY.get_sample_value(name, labels) or 0.0
 
 
 @dataclass
@@ -189,3 +195,108 @@ async def test_concurrent_refreshes_are_serialized(api, monkeypatch):
 
     assert max_active == 1
     assert sorted(r.json()["new_items"] for r in responses) == [0, 0, 3]
+
+
+async def test_metrics_count_feed_fetch_outcomes(env):
+    ok_before = metric("monitor_feed_fetch_total", source="ria_test", outcome="ok")
+    error_before = metric("monitor_feed_fetch_total", source="tass_test", outcome="fetch_error")
+    env.feeds.pop("https://tass.test/rss")
+
+    assert await env.poll() == 2
+
+    assert metric("monitor_feed_fetch_total", source="ria_test", outcome="ok") - ok_before == 1
+    assert (
+        metric("monitor_feed_fetch_total", source="tass_test", outcome="fetch_error") - error_before
+        == 1
+    )
+    assert metric("monitor_last_feed_success_timestamp_seconds", source="ria_test") > 0
+
+
+async def test_metrics_count_parse_errors(env, monkeypatch):
+    def broken_parse(*args, **kwargs):
+        raise ValueError("malformed feed")
+
+    monkeypatch.setattr(poller, "parse_feed", broken_parse)
+    sources = ("ria_test", "tass_test", "kommersant_test")
+    before = {
+        source: metric("monitor_feed_fetch_total", source=source, outcome="parse_error")
+        for source in sources
+    }
+    ok_before = metric("monitor_feed_fetch_total", source="ria_test", outcome="ok")
+
+    assert await env.poll() == 0
+
+    for source in sources:
+        assert (
+            metric("monitor_feed_fetch_total", source=source, outcome="parse_error")
+            - before[source]
+            == 1
+        )
+    assert metric("monitor_feed_fetch_total", source="ria_test", outcome="ok") - ok_before == 0
+
+
+async def test_metrics_count_item_stages(env):
+    before = {
+        stage: metric("monitor_feed_items_total", source="ria_test", stage=stage)
+        for stage in ("parsed", "skipped", "new", "published", "publish_failed")
+    }
+
+    assert await env.poll() == 3
+
+    deltas = {
+        stage: metric("monitor_feed_items_total", source="ria_test", stage=stage) - value
+        for stage, value in before.items()
+    }
+    assert deltas == {
+        "parsed": 1,
+        "skipped": 0,
+        "new": 1,
+        "published": 1,
+        "publish_failed": 0,
+    }
+
+
+async def test_metrics_count_publish_failures(env, monkeypatch):
+    real_publish = publisher.publish_item
+    failed_before = metric("monitor_feed_items_total", source="tass_test", stage="publish_failed")
+    published_before = metric("monitor_feed_items_total", source="tass_test", stage="published")
+
+    async def flaky_publish(broker, item):
+        if "tass" in str(item.link):
+            raise ConnectionError("broker unavailable")
+        await real_publish(broker, item)
+
+    monkeypatch.setattr(publisher, "publish_item", flaky_publish)
+
+    assert await env.poll() == 2
+    assert (
+        metric("monitor_feed_items_total", source="tass_test", stage="publish_failed")
+        - failed_before
+        == 1
+    )
+    assert (
+        metric("monitor_feed_items_total", source="tass_test", stage="published") - published_before
+        == 0
+    )
+
+
+async def test_metrics_endpoint(api):
+    response = await api.get("/metrics")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "monitor_feed_fetch_total" in response.text
+    assert "monitor_poll_duration_seconds" in response.text
+
+
+async def test_metrics_count_poll_trigger(api):
+    polls_before = metric("monitor_polls_total", trigger="refresh", outcome="ok")
+    durations_before = metric("monitor_poll_duration_seconds_count", trigger="refresh")
+
+    response = await api.post("/refresh")
+
+    assert response.json() == {"new_items": 3}
+    assert metric("monitor_polls_total", trigger="refresh", outcome="ok") - polls_before == 1
+    assert metric("monitor_poll_duration_seconds_count", trigger="refresh") - durations_before == 1
+    assert metric("monitor_last_poll_new_items") == 3
+    assert metric("monitor_last_poll_timestamp_seconds") > 0

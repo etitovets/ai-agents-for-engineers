@@ -42,6 +42,8 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/news uv run pyte
 docker compose up --build -d              # full stack
 curl http://127.0.0.1:8000/health         # {"status":"ok"}
 curl -X POST http://127.0.0.1:8000/refresh   # {"new_items": N}
+curl http://127.0.0.1:8000/metrics        # monitor Prometheus metrics
+curl http://127.0.0.1:9100/metrics        # worker Prometheus metrics
 docker compose exec postgres psql -U postgres -d news -c "SELECT count(*) FROM news;"
 ```
 
