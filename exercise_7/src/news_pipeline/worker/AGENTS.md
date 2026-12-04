@@ -6,6 +6,43 @@ Consumes `NewsItem` from RabbitMQ `news.incoming`, runs spaCy NER, persists to P
 Runs as `faststream run news_pipeline.worker.app:app` (container `news-worker`).
 Must not import anything from `news_pipeline.monitor`.
 
+## Stack (current implementation)
+
+Python 3.12, uv (dependency group `worker`), FastStream, py3langid 0.2.x, spaCy 3.7 with models
+`ru_core_news_sm`, `en_core_web_sm`, `xx_ent_wiki_sm` (spaCy 3.7 requires `numpy<2`, which is why
+py3langid is pinned below 0.3), asyncpg, prometheus-client. Style: ruff, line length 100. Uses the
+shared `news_pipeline/config.py`, `schemas.py`, `transport.py` (changing them is a contract change).
+
+## Commands (run from the repo root)
+
+```bash
+uv sync --all-groups                                   # setup, incl. worker group + spaCy models
+uv run ruff format --check src/news_pipeline/worker tests/test_worker.py tests/test_repository.py
+uv run ruff check src/news_pipeline/worker tests/test_worker.py tests/test_repository.py
+uv run ruff format --check . && uv run ruff check .    # after touching shared modules
+uv run pytest tests/test_worker.py tests/test_repository.py   # 2 DB tests skip without TEST_DATABASE_URL
+TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/news uv run pytest tests/test_repository.py
+# local run against the Compose broker and database:
+RABBITMQ_HOST=127.0.0.1 POSTGRES_HOST=127.0.0.1 uv run faststream run news_pipeline.worker.app:app
+docker compose up --build -d worker                    # rebuild + restart in Compose
+docker compose logs worker --tail 50                   # models loaded once, "Stored ... language=.."
+curl http://127.0.0.1:9100/metrics                     # Prometheus metrics
+```
+
+Definition of done: the ruff and pytest commands above pass. Changes to ack, DB writes or NER
+routing also need the `TEST_DATABASE_URL` tests and a Compose round-trip (root `AGENTS.md` ->
+"Stack commands").
+
+## External interface (keep it if the worker is reimplemented)
+
+- Consumes `news.incoming` per `docs/architecture/message-contract.md`; follows the ack matrix below.
+- Writes per `docs/architecture/data-model.md`: news + entities in one transaction, idempotent on
+  `link`, labels normalized to PER/ORG/LOC/MISC; any input language accepted.
+- Prometheus metrics over HTTP on `WORKER_METRICS_PORT` (9100).
+- Reads env: `RABBITMQ_*`, `POSTGRES_*`, `DB_POOL_*`, `NER_MODELS`, `NER_FALLBACK_MODEL`,
+  `NER_MAX_CHARS`, `LANG_DETECT_MIN_PROB`, `WORKER_MAX_RETRIES`, `WORKER_METRICS_PORT`,
+  `STARTUP_RETRY_*`, `LOG_LEVEL`.
+
 ## Modules
 
 | File | Role |
@@ -85,4 +122,4 @@ change ack/reject/requeue behaviour. Labels are bounded (`outcome`, configured `
 - `tests/test_repository.py` — `FakePool` unit tests; real Postgres tests run only with
   `TEST_DATABASE_URL` (replay idempotency, rollback on entity failure).
 
-Run: `uv run pytest tests/test_worker.py tests/test_repository.py`.
+How to run them: see "Commands" above.

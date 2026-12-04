@@ -1,5 +1,19 @@
 # Progress
 
+## 2026-12-04 — Technology-neutral root AGENTS.md
+
+- Root `AGENTS.md`: removed the Python stack and commands; boundary rule and invariants 5/7 are
+  stated without implementation details; only language-agnostic "Stack commands" (compose, psql,
+  queue status) remain; definition of done points to each service's "Commands".
+- `monitor/AGENTS.md`, `worker/AGENTS.md`: new "Stack", "Commands", definition of done and
+  "External interface (keep it if reimplemented)" sections; the old `Run:` lines removed.
+- `docs/principles/agent-workflow.md`: "Edit" and "Verify" now refer to the service `AGENTS.md`.
+
+Verification (markdown-only change): root `AGENTS.md` is 91 lines; no `uv`/`ruff`/`pytest`/
+`asyncio` in the root; all referenced paths exist. The new per-service commands were run as
+written: monitor ruff OK, pytest 27 passed; worker ruff OK, pytest 37 passed, 2 skipped.
+Full suite: ruff OK, 64 passed, 2 skipped (DB tests without `TEST_DATABASE_URL`).
+
 ## 2026-12-04 — Prometheus metrics (plan 001 v0.2)
 
 - Added `prometheus-client` 0.26.0 to the main dependency group and locked it.

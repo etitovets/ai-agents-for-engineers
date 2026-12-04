@@ -31,32 +31,25 @@ flowchart LR
 ## 3. Edit
 
 - Small slices; keep each slice green (tests pass) before moving on.
-- Match surrounding style: ruff rules in `pyproject.toml`, line length 100, type hints,
-  module docstrings that state policy.
-- Keep the service boundary: monitor and worker import only `config`, `schemas`, `transport`.
-- New settings -> `config.py` + README env table. New dependency -> `pyproject.toml` + `uv lock`,
-  in the right group (`worker` for spaCy-only things, `dev` for tooling).
-- Add or adjust tests together with behaviour changes; prefer the existing fakes
-  (`httpx.MockTransport`, `TestRabbitBroker`, `FakeNlp`, `FakePool`).
+- Match the stack and style of the service you are in, as described in its `AGENTS.md`
+  ("Stack" section). Services may be implemented in different languages.
+- Keep the service boundary: services share only the message contract and env settings
+  (in the current Python implementation: `config`, `schemas`, `transport`).
+- New settings -> the shared settings implementation + README env table. New dependency -> the
+  service's own dependency manifest (see its `AGENTS.md`).
+- Add or adjust tests together with behaviour changes; prefer the existing test doubles listed in
+  the service's `AGENTS.md` ("Tests").
 
 ## 4. Verify
 
-Always:
+Always: the checks in the "Commands" section of every service you touched
+(`src/news_pipeline/monitor/AGENTS.md`, `src/news_pipeline/worker/AGENTS.md`). A change to the
+shared contract or settings means running both services' checks.
 
-```bash
-uv run ruff format --check .
-uv run ruff check .
-uv run pytest
-```
-
-Additionally, when the change touches broker, ack, DB or Compose:
-
-```bash
-TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/news uv run pytest tests/test_repository.py
-docker compose up --build -d
-curl http://127.0.0.1:8000/health && curl -X POST http://127.0.0.1:8000/refresh
-docker compose logs worker --tail 50
-```
+Additionally, when the change touches broker, ack, DB or Compose: the service's DB/integration
+checks and a Compose round-trip with the "Stack commands" from the root `AGENTS.md`
+(`docker compose up --build -d`, service smoke checks, `docker compose logs <service>`, psql and
+queue status).
 
 Report what was actually run and observed. Never claim a check passed if it was not run;
 say "not verified" and why.

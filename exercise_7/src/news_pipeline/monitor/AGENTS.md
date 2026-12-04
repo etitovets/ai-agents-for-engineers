@@ -4,6 +4,41 @@ Polls RSS feeds, deduplicates, publishes `NewsItem` to RabbitMQ, exposes an HTTP
 Runs as `uvicorn news_pipeline.monitor.app:app` (container `news-monitor`, port 8000).
 Must not import anything from `news_pipeline.worker`.
 
+## Stack (current implementation)
+
+Python 3.12, uv, FastAPI + uvicorn, FastStream `RabbitBroker`, httpx, feedparser, aiosqlite,
+prometheus-client. Style: ruff, line length 100. Uses the shared `news_pipeline/config.py`,
+`schemas.py`, `transport.py` (changing them is a contract change for both services).
+
+## Commands (run from the repo root)
+
+```bash
+uv sync --all-groups                                   # setup
+uv run ruff format --check src/news_pipeline/monitor tests/test_monitor.py tests/test_feeds.py
+uv run ruff check src/news_pipeline/monitor tests/test_monitor.py tests/test_feeds.py
+uv run ruff format --check . && uv run ruff check .    # after touching shared modules
+uv run pytest tests/test_feeds.py tests/test_monitor.py
+# local run against the Compose broker:
+RABBITMQ_HOST=127.0.0.1 DEDUP_DB_PATH=./seen.sqlite uv run uvicorn news_pipeline.monitor.app:app --port 8000
+docker compose up --build -d monitor                   # rebuild + restart in Compose
+docker compose logs monitor --tail 50
+curl http://127.0.0.1:8000/health                      # {"status":"ok"}
+curl -X POST http://127.0.0.1:8000/refresh             # {"new_items": N}
+curl http://127.0.0.1:8000/metrics                     # Prometheus metrics
+```
+
+Definition of done: the ruff and pytest commands above pass. Changes to publish, confirm or
+dedup behaviour also need a Compose round-trip (root `AGENTS.md` -> "Stack commands").
+
+## External interface (keep it if the monitor is reimplemented)
+
+- HTTP on port 8000: `GET /health` -> `{"status":"ok"}`, `POST /refresh` -> `{"new_items": N}`
+  (single-flight with the schedule), `GET /metrics` (Prometheus text format).
+- Publishes to `news.incoming` exactly per `docs/architecture/message-contract.md`.
+- Marks an item seen only after the broker confirms; dedup state survives restarts.
+- Reads env: `FEED_URLS`, `POLL_INTERVAL_SECONDS`, `HTTP_REQUEST_TIMEOUT_SECONDS`,
+  `HTTP_USER_AGENT`, `DEDUP_DB_PATH`, `RABBITMQ_*`, `STARTUP_RETRY_*`, `LOG_LEVEL`.
+
 ## Modules
 
 | File | Role |
@@ -36,7 +71,7 @@ Must not import anything from `news_pipeline.worker`.
   refreshes, metric deltas for fetch/parse outcomes, item stages and publish failures.
 - Fixtures with sample RSS: `tests/fixtures.py`.
 
-Run: `uv run pytest tests/test_feeds.py tests/test_monitor.py`.
+How to run them: see "Commands" above.
 
 ## Before changing
 
