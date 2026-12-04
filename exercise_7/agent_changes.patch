@@ -1,0 +1,1237 @@
+diff --git a/exercise_7/AGENTS.md b/exercise_7/AGENTS.md
+index 006c4a5..2a527e2 100644
+--- a/exercise_7/AGENTS.md
++++ b/exercise_7/AGENTS.md
+@@ -42,6 +42,8 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/news uv run pyte
+ docker compose up --build -d              # full stack
+ curl http://127.0.0.1:8000/health         # {"status":"ok"}
+ curl -X POST http://127.0.0.1:8000/refresh   # {"new_items": N}
++curl http://127.0.0.1:8000/metrics        # monitor Prometheus metrics
++curl http://127.0.0.1:9100/metrics        # worker Prometheus metrics
+ docker compose exec postgres psql -U postgres -d news -c "SELECT count(*) FROM news;"
+ ```
+ 
+diff --git a/exercise_7/Dockerfile.worker b/exercise_7/Dockerfile.worker
+index c2aa7bb..0ec7205 100644
+--- a/exercise_7/Dockerfile.worker
++++ b/exercise_7/Dockerfile.worker
+@@ -28,4 +28,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
+ 
+ RUN python -c "import spacy; [spacy.load(m) for m in ('ru_core_news_sm', 'en_core_web_sm', 'xx_ent_wiki_sm')]"
+ 
++EXPOSE 9100
++
+ CMD ["faststream", "run", "news_pipeline.worker.app:app"]
+diff --git a/exercise_7/README.md b/exercise_7/README.md
+index 58f8640..a17df19 100644
+--- a/exercise_7/README.md
++++ b/exercise_7/README.md
+@@ -98,6 +98,7 @@ See `.env.example`. All settings have defaults in `news_pipeline/config.py`.
+ | `LANG_DETECT_MIN_PROB` | `0.5` | Minimum detection probability to use a language-specific model |
+ | `NER_MAX_CHARS` | `20000` | `title + "\n" + text` is truncated to this many characters before NER |
+ | `WORKER_MAX_RETRIES` | `3` | Requeues per message for transient failures |
++| `WORKER_METRICS_PORT` | `9100` | Port of the worker Prometheus exporter |
+ | `STARTUP_RETRY_ATTEMPTS` / `STARTUP_RETRY_DELAY_SECONDS` | `10` / `3` | Connection retries at startup |
+ | `LOG_LEVEL` | `INFO` | Log level |
+ 
+@@ -123,6 +124,54 @@ Default feeds: `https://ria.ru/export/rss2/archive/index.xml`, `https://tass.ru/
+   - database or other unexpected error: **nack with requeue**, up to `WORKER_MAX_RETRIES` times per Worker process, then **reject**. The counter is in memory, so a Worker restart resets it. No dead-letter queue is configured, so rejected messages are dropped after being logged.
+ - Language detection and SpaCy inference run in `asyncio.to_thread`, so they do not block the event loop. All models are loaded once in the FastStream `on_startup` hook. An unknown language or a detection error uses the fallback model; it is never a reason to reject.
+ 
++## Metrics
++
++Both services expose Prometheus text metrics over HTTP:
++
++| Endpoint | Service | Port |
++|----------|---------|------|
++| `http://127.0.0.1:8000/metrics` | monitor | 8000 |
++| `http://127.0.0.1:9100/metrics` | worker | `WORKER_METRICS_PORT` (default 9100) |
++
++The monitor exposes per-feed health and throughput:
++
++- `monitor_feed_fetch_total{source,outcome}` — attempts, outcome `ok` / `fetch_error` / `parse_error`;
++- `monitor_feed_fetch_duration_seconds{source}` — feed download latency;
++- `monitor_feed_items_total{source,stage}` — `parsed` / `skipped` / `new` / `published` / `publish_failed`;
++- `monitor_last_feed_success_timestamp_seconds{source}` — freshness of each feed;
++- `monitor_polls_total{trigger,outcome}` and `monitor_poll_duration_seconds{trigger}` — `schedule` vs `refresh`;
++- `monitor_last_poll_timestamp_seconds`, `monitor_last_poll_new_items`.
++
++The worker exposes per-attempt processing outcomes and latency:
++
++- `worker_messages_total{outcome}` — `stored` / `duplicate` / `invalid` / `ner_error` / `db_error`;
++- `worker_ner_duration_seconds`, `worker_db_duration_seconds`, `worker_entities_per_news`;
++- `worker_ner_model_total{model}`, `worker_ner_language_total{language}`;
++- `worker_messages_in_flight`.
++
++Example scrape configuration:
++
++```yaml
++scrape_configs:
++  - job_name: news-monitor
++    static_configs:
++      - targets: ["monitor:8000"]
++  - job_name: news-worker
++    static_configs:
++      - targets: ["worker:9100"]
++```
++
++Notes:
++
++- Counters are per **attempt**: a transient DB failure increments `outcome="db_error"` on every
++  redelivery, and the message may still be stored later.
++- Labels are bounded (feed sources, configured models, detector languages). Article links and
++  message sources are never used as labels.
++- Each container is a single process; Prometheus multiprocess mode is not used.
++- The endpoints are unauthenticated. The worker publishes `9100:9100` for local use; a fixed host
++  port conflicts with `docker compose --scale worker=N`, so drop the mapping when scaling.
++- Exporter bind failure is logged and does not stop ingestion.
++
+ ## Database initialization
+ 
+ The PostgreSQL container runs `db/init.sql` (mounted into `/docker-entrypoint-initdb.d/`) on first startup of an empty data volume:
+@@ -169,6 +218,29 @@ Docker Compose round-trip (`docker compose up --build -d`, live feeds reachable)
+ - After `docker compose restart monitor`, the startup poll published only 1 new article (dedup state survived the restart).
+ - Scheduled poll: with no manual calls, the Monitor polled at 07:24:48 UTC, 300 s after the previous poll at 07:19:47, and published 17 new items (RIA 2, TASS 14, Kommersant 1). Queue afterwards: 0 ready / 0 unacked.
+ 
++### Metrics verification (2026-12-04, local)
++
++- `uv run ruff format --check .` -> 23 files already formatted.
++- `uv run ruff check .` -> All checks passed.
++- `uv run pytest -q` -> 64 passed, 2 skipped (DB tests without `TEST_DATABASE_URL`).
++- New tests cover monitor fetch/parse/publish counters, item stages, poll trigger, `/metrics`,
++  every worker outcome delta, and the worker exporter on an ephemeral port.
++- Docker Compose round-trip (`docker compose up --build -d`, live feeds, temporary local `.env`):
++  all four containers up; the startup poll published 720 items (RIA 93, TASS 98, Kommersant 492,
++  BBC 37) and the worker stored 720 news rows / 2831 entity rows.
++  - `:8000/metrics`: `monitor_feed_fetch_total{outcome="ok"}` = 1 for all four sources;
++    `monitor_feed_items_total{stage="published"}` matched each feed's item count;
++    `monitor_last_feed_success_timestamp_seconds` was within one poll interval.
++    `POST /refresh` returned `{"new_items":0}` and incremented `monitor_polls_total{trigger="refresh"}`.
++  - `:9100/metrics`: `worker_messages_total{outcome="stored"}` = 720; NER and DB histogram counts
++    = 720; model and language counters were populated.
++  - Invalid payload: `worker_messages_total{outcome="invalid"}` went 0 -> 1.
++  - Replay: `worker_messages_total{outcome="duplicate"}` went 0 -> 1 with DB counts unchanged
++    (720 news / 2831 entities).
++  - The stack was brought down with `docker compose down` (no `-v`); volumes were preserved.
++  - A temporary `.env` was required because `.env.example` is still missing (TD-11); it was removed
++    after verification.
++
+ ## Troubleshooting history (fixed issues)
+ 
+ The first `docker compose up` failed. These issues were found from the logs and code review and are now fixed:
+diff --git a/exercise_7/docker-compose.yml b/exercise_7/docker-compose.yml
+index b98f453..bf50ac2 100644
+--- a/exercise_7/docker-compose.yml
++++ b/exercise_7/docker-compose.yml
+@@ -54,6 +54,8 @@ services:
+       context: .
+       dockerfile: Dockerfile.worker
+     container_name: news-worker
++    ports:
++      - "9100:9100"
+     env_file:
+       - .env
+     depends_on:
+diff --git a/exercise_7/docs/architecture/overview.md b/exercise_7/docs/architecture/overview.md
+index 9431238..13baf87 100644
+--- a/exercise_7/docs/architecture/overview.md
++++ b/exercise_7/docs/architecture/overview.md
+@@ -35,7 +35,7 @@ and on demand via `POST /refresh`. All polls are serialized by one `asyncio.Lock
+ | RabbitMQ | `news-rabbitmq` | `rabbitmq:3-management`, ports 5672/15672 | Durable queue, at-least-once delivery |
+ | PostgreSQL | `news-postgres` | `postgres:16`, port 5432 | `news`, `entities`; schema from `db/init.sql` |
+ | Monitor | `news-monitor` | FastAPI, uvicorn, FastStream `RabbitBroker`, httpx, feedparser, aiosqlite | Poll, dedup, publish, HTTP API on 8000 |
+-| Worker | `news-worker` | FastStream, py3langid, spaCy `ru_core_news_sm` / `en_core_web_sm` / `xx_ent_wiki_sm`, asyncpg | Consume, detect language, NER, persist |
++| Worker | `news-worker` | FastStream, py3langid, spaCy `ru_core_news_sm` / `en_core_web_sm` / `xx_ent_wiki_sm`, asyncpg | Consume, detect language, NER, persist; metrics exporter on 9100 |
+ 
+ The pipeline is language-agnostic: the monitor parses any RSS feed, and the worker picks
+ an NER model per article. Details: `src/news_pipeline/worker/AGENTS.md`, "Multilingual NER".
+@@ -49,6 +49,21 @@ news_pipeline/
+   worker/                               <- imports shared only
+ ```
+ 
++## Observability
++
++Both services expose Prometheus metrics over HTTP via `prometheus-client`; each uses a private
++`CollectorRegistry` (single-process mode, no multiprocess collector).
++
++| Endpoint | Service | Port | Source |
++|----------|---------|------|--------|
++| `GET /metrics` | monitor | 8000 (`MONITOR_PORT`) | `src/news_pipeline/monitor/metrics.py` |
++| `GET /metrics` | worker | 9100 (`WORKER_METRICS_PORT`) | `src/news_pipeline/worker/metrics.py` |
++
++Key series: per-feed fetch outcomes/items/freshness and poll latency in the monitor;
++per-attempt outcomes (`stored`/`duplicate`/`invalid`/`ner_error`/`db_error`), NER/DB latency,
++entity counts and detected language/model in the worker. Labels are bounded; the worker never
++labels by message `source` or article link. Details: `docs/execution-plans/001-metrics.md`.
++
+ ## Volumes
+ 
+ | Volume | Mounted in | Holds |
+diff --git a/exercise_7/docs/execution-plans/001-metrics.md b/exercise_7/docs/execution-plans/001-metrics.md
+index fbf00d8..74da17c 100644
+--- a/exercise_7/docs/execution-plans/001-metrics.md
++++ b/exercise_7/docs/execution-plans/001-metrics.md
+@@ -2,9 +2,10 @@
+ 
+ | Field | Value |
+ |-------|-------|
+-| Version | 0.1 (draft) |
+-| Status | proposed — not started |
++| Version | 0.3 |
++| Status | implemented and verified |
+ | Created | 2026-12-02 |
++| Updated | 2026-12-04 |
+ | Owner | agent + user review |
+ | Related | `docs/technical-debt/known-issues.md` ("No metrics") |
+ 
+@@ -21,38 +22,66 @@ worker outcomes (stored / duplicate / rejected / requeued) and latency of NER an
+ 
+ ## Design
+ 
+-- Library: `prometheus-client` (main dependency group, used by both services).
++- Library: `prometheus-client` (main dependency group, used by both services; locked at 0.26.0).
+ - Monitor: expose `GET /metrics` on the existing FastAPI app (port 8000).
+ - Worker: `prometheus_client.start_http_server(WORKER_METRICS_PORT)` in `on_startup`
+-  (new setting, default `9100`); expose the port in `docker-compose.yml`.
++  (setting, default `9100`); the port is published in `docker-compose.yml`.
+ - Metric definitions live in each service (`monitor/metrics.py`, `worker/metrics.py`); nothing
+-  shared, to keep the service boundary.
++  is shared, to keep the service boundary.
++- Each service owns a private `CollectorRegistry`. This keeps monitor and worker series separate
++  when both modules are imported in one test process and avoids default-registry surprises.
++- Counter names are declared without `_total`; the client exports `<name>_total`.
+ 
+ ### Metrics
+ 
+ | Name | Type | Labels | Where |
+ |------|------|--------|-------|
+ | `monitor_feed_fetch_total` | Counter | `source`, `outcome` (`ok`/`fetch_error`/`parse_error`) | `poller._load_feed` |
+-| `monitor_feed_items_total` | Counter | `source`, `stage` (`parsed`/`new`/`published`/`publish_failed`) | `poller.poll_all_feeds` |
+-| `monitor_poll_duration_seconds` | Histogram | `trigger` (`schedule`/`refresh`) | `app.run_poll` |
++| `monitor_feed_fetch_duration_seconds` | Histogram | `source` | `poller._load_feed` |
++| `monitor_feed_items_total` | Counter | `source`, `stage` (`parsed`/`skipped`/`new`/`published`/`publish_failed`) | `poller.poll_all_feeds` |
++| `monitor_last_feed_success_timestamp_seconds` | Gauge | `source` | `poller._load_feed` |
++| `monitor_polls_total` | Counter | `trigger` (`schedule`/`refresh`), `outcome` (`ok`/`error`) | `app.run_poll` |
++| `monitor_poll_duration_seconds` | Histogram | `trigger` | `app.run_poll` |
+ | `monitor_last_poll_timestamp_seconds` | Gauge | — | `app.run_poll` |
++| `monitor_last_poll_new_items` | Gauge | — | `app.run_poll` |
+ | `worker_messages_total` | Counter | `outcome` (`stored`/`duplicate`/`invalid`/`ner_error`/`db_error`) | `app.process_news`, middleware |
++| `worker_messages_in_flight` | Gauge | — | `process_news` |
+ | `worker_ner_duration_seconds` | Histogram | — | `process_news` around `ner.extract` |
+ | `worker_db_duration_seconds` | Histogram | — | `process_news` around repository call |
+ | `worker_entities_per_news` | Histogram | — | after successful insert |
++| `worker_ner_model_total` | Counter | `model` | after extraction |
++| `worker_ner_language_total` | Counter | `language` | after extraction |
+ 
+-Label values are bounded (source names come from `FEED_URLS`); never use `link` as a label.
++Label values are bounded. Monitor `source` comes from `FEED_URLS`; worker `model` comes from the
++configured model map and `language` from the detector. Never label by `link`, `title`,
++`message_id` or the message `source` (the payload field is unbounded).
++
++`worker_messages_total` counts **attempts**, not final messages: a poison DB message increments
++`db_error` on every redelivery and may still be stored later.
++
++### Deliberate exclusions
++
++- FastStream's `RabbitPrometheusMiddleware` is not used. Its Rabbit publish provider reads
++  `routing_key`, while the monitor publishes by `queue=`, and on the worker it records handler
++  exceptions as `status="error"` before FastStream's watcher decides nack/reject. The domain
++  counters above are more accurate for the ack matrix.
++- No multiprocess mode: each container runs one process. One exporter per worker container.
+ 
+ ## Steps
+ 
+-- [ ] 1. Add `prometheus-client` to `pyproject.toml`, `uv lock`, add `WORKER_METRICS_PORT` to `config.py` and README.
+-- [ ] 2. Monitor: `monitor/metrics.py`, instrument `poller.py` and `app.py`, add `/metrics` route.
+-- [ ] 3. Monitor tests: counters change after a poll with a failing feed and a failed publish (`tests/test_monitor.py`).
+-- [ ] 4. Worker: `worker/metrics.py`, instrument `process_news` and `reject_invalid_payload`, start exporter in `on_startup`.
+-- [ ] 5. Worker tests: each ack-matrix path increments the right `outcome` (`tests/test_worker.py`).
+-- [ ] 6. Compose: expose worker metrics port; update `docs/architecture/overview.md`.
+-- [ ] 7. Verify: ruff + pytest; Compose round-trip, `curl :8000/metrics` and `curl :9100/metrics`.
+-- [ ] 8. Update `known-issues.md` (remove "No metrics"), `memory/`, this plan's status.
++- [x] 1. Add `prometheus-client` to `pyproject.toml`, `uv lock`, add `WORKER_METRICS_PORT` to
++      `config.py` and README.
++- [x] 2. Monitor: `monitor/metrics.py`, instrument `poller.py` and `app.py`, add `/metrics` route.
++- [x] 3. Monitor tests: fetch/parse outcomes, item stages, publish failures, poll trigger,
++      `/metrics` endpoint.
++- [x] 4. Worker: `worker/metrics.py`, instrument `process_news` and `reject_invalid_payload`,
++      start/stop the exporter in `on_startup`/`on_shutdown`.
++- [x] 5. Worker tests: each ack-matrix path increments the right `outcome`; exporter serves
++      `/metrics`.
++- [x] 6. Compose: publish worker metrics port; update `docs/architecture/overview.md`.
++- [x] 7. Verify: ruff + pytest; Compose round-trip, `curl :8000/metrics` and
++      `curl :9100/metrics`; invalid-payload and replay checks.
++- [x] 8. Update `known-issues.md` (remove "No metrics"), `memory/`, this plan's status.
+ 
+ ## Acceptance checks
+ 
+@@ -62,16 +91,23 @@ Label values are bounded (source names come from `FEED_URLS`); never use `link`
+   `worker_messages_total{outcome="stored"}` grows to match new `news` rows.
+ - Publishing an invalid message increments `worker_messages_total{outcome="invalid"}`.
+ - Replaying a stored article increments `outcome="duplicate"` and leaves the DB unchanged.
++- Every healthy source has `monitor_last_feed_success_timestamp_seconds` within one poll interval
++  of `time()`.
+ 
+ ## Risks
+ 
+ - Prometheus multiprocess mode is not needed (single uvicorn and FastStream process); if workers
+   are later run with multiple processes, the exporter design must change.
+ - Exception-to-outcome mapping must not change ack behaviour: instrument around, re-raise as-is.
+-- Worker port collision on the host; keep it configurable.
++- Exporter bind failure (port collision) is logged and ignored so ingestion still starts.
++- A fixed host mapping `9100:9100` conflicts with `docker compose --scale worker=N`; remove the
++  mapping or use service discovery when scaling.
++- Metrics are unauthenticated; expose them only on trusted networks.
+ 
+ ## Progress log
+ 
+ | Date | Version | Change |
+ |------|---------|--------|
+ | 2026-12-02 | 0.1 | Plan drafted |
++| 2026-12-04 | 0.2 | Refined design (per-service registries, feed freshness/latency, language/model counters, exporter failure handling, test isolation); implemented monitor/worker metrics, tests and Compose port |
++| 2026-12-04 | 0.3 | Compose round-trip passed: 720 items published/stored, both `/metrics` endpoints live, invalid and replay outcomes verified; stack brought down without deleting volumes. A temporary `.env` was needed because TD-11 is still open |
+diff --git a/exercise_7/docs/technical-debt/known-issues.md b/exercise_7/docs/technical-debt/known-issues.md
+index e471740..34b3341 100644
+--- a/exercise_7/docs/technical-debt/known-issues.md
++++ b/exercise_7/docs/technical-debt/known-issues.md
+@@ -17,7 +17,6 @@ of scope for your task, add it here instead of fixing it in passing.
+ | TD-09 | monitor | low |
+ | TD-10 | worker | low |
+ | TD-11 | docs / repo | low |
+-| TD-12 | observability | medium |
+ | TD-13 | worker / data | low |
+ | TD-14 | worker / NER quality | medium |
+ | TD-15 | worker / NER quality | low |
+@@ -83,10 +82,6 @@ of scope for your task, add it here instead of fixing it in passing.
+   `cp .env.example .env` fails.
+ - **Fix:** add `.env.example` and `.python-version`, drop the `.bak` mention.
+ 
+-## TD-12 No metrics
+-- **Impact:** throughput, per-feed failures and the reject rate are visible only in logs.
+-- **Plan:** `docs/execution-plans/001-metrics.md`.
+-
+ ## TD-13 Article language and NER model are not stored
+ - **Impact:** you cannot query news by language or tell which model produced the entities;
+   the language is only in the worker logs (`Stored ... language=.. model=..`).
+diff --git a/exercise_7/memory/active-context.md b/exercise_7/memory/active-context.md
+index e69de29..7fa47f2 100644
+--- a/exercise_7/memory/active-context.md
++++ b/exercise_7/memory/active-context.md
+@@ -0,0 +1,10 @@
++# Active context
++
++- **Now:** Prometheus metrics for monitor + worker are implemented and verified
++  (`docs/execution-plans/001-metrics.md` v0.3). Ruff, pytest and the Compose round-trip passed.
++- **Next step:** nothing blocking. Optional follow-ups: Prometheus/Grafana stack, alert rules,
++  or TD-11 (missing `.env.example`).
++- **Open questions:** none. Worker host port `9100:9100` conflicts with
++  `docker compose --scale worker=N`; documented, drop the mapping if scaling.
++- **Constraints:** no contract/schema/ack changes. Metrics labels stay bounded (no link/title/
++  message source). Exporter failure must not stop ingestion.
+diff --git a/exercise_7/memory/decisions.md b/exercise_7/memory/decisions.md
+index e69de29..f825bd0 100644
+--- a/exercise_7/memory/decisions.md
++++ b/exercise_7/memory/decisions.md
+@@ -0,0 +1,21 @@
++# Decisions
++
++## 2026-12-04 — Prometheus metrics
++
++- **Private `CollectorRegistry` per service** instead of the default registry: keeps monitor and
++  worker series isolated when both modules are imported in one test process and avoids
++  duplicate-registration surprises. Process/GC collectors are omitted; domain metrics only.
++- **Metric definitions stay in each service** (`monitor/metrics.py`, `worker/metrics.py`): the
++  monitor/worker boundary allows sharing only `config`, `schemas`, `transport`.
++- **No FastStream `RabbitPrometheusMiddleware`:** its Rabbit publish provider reads
++  `routing_key` while the monitor publishes by `queue=`, and on consume it records exceptions
++  before FastStream's watcher decides nack/reject. The domain counters are more accurate.
++- **Counters count attempts, not final messages:** a DB error increments `db_error` on every
++  redelivery and may later increment `stored`. Documented in metric help and README.
++- **Worker `source` is not a metric label** because it comes from the queue payload and is
++  unbounded; monitor `source` is safe because it comes from `FEED_URLS`.
++- **Exporter bind failure is non-fatal** (logged, ingestion continues). Fixed host port
++  `9100:9100` is local-dev friendly but breaks `--scale worker`; documented.
++- **Endpoints only:** no Prometheus/Grafana containers in this change.
++- **Compose verification used a temporary local `.env`** (defaults only) because `.env.example`
++  is still missing (TD-11); the file was removed after the run and is not part of the change.
+diff --git a/exercise_7/memory/progress.md b/exercise_7/memory/progress.md
+index e69de29..2f8af39 100644
+--- a/exercise_7/memory/progress.md
++++ b/exercise_7/memory/progress.md
+@@ -0,0 +1,24 @@
++# Progress
++
++## 2026-12-04 — Prometheus metrics (plan 001 v0.2)
++
++- Added `prometheus-client` 0.26.0 to the main dependency group and locked it.
++- Monitor: `monitor/metrics.py` (private registry), feed fetch outcomes/duration, item stages,
++  per-feed freshness, poll runs/duration, `GET /metrics` on port 8000.
++- Worker: `worker/metrics.py` (private registry), per-attempt outcomes, in-flight gauge,
++  NER/DB duration, entities, language/model counters, exporter on `WORKER_METRICS_PORT=9100`
++  with non-fatal bind failure and clean shutdown.
++- Compose publishes `9100:9100`; `Dockerfile.worker` exposes 9100.
++- Tests: monitor metric deltas + `/metrics`; worker deltas for every ack path + exporter endpoint.
++- Docs: plan 001 updated to v0.2, architecture overview, README metrics section, nested
++  `AGENTS.md`, root commands, TD-12 removed.
++
++Verification so far:
++
++- `uv run ruff format .` -> 23 files unchanged after formatting.
++- `uv run ruff check .` -> All checks passed.
++- `uv run pytest -q` -> 64 passed, 2 skipped (DB tests need `TEST_DATABASE_URL`).
++- Compose round-trip -> passed: 720 items published and stored (720 news / 2831 entities);
++  both `/metrics` endpoints live; `stored` = 720; invalid 0 -> 1; replay duplicate 0 -> 1 with DB
++  counts unchanged. Stack brought down with `docker compose down` (volumes preserved). A temporary
++  `.env` was created (TD-11 still open) and removed after verification.
+diff --git a/exercise_7/pyproject.toml b/exercise_7/pyproject.toml
+index a719fe3..03ecf5b 100644
+--- a/exercise_7/pyproject.toml
++++ b/exercise_7/pyproject.toml
+@@ -13,6 +13,7 @@ dependencies = [
+     "httpx>=0.27,<0.28",
+     "aiosqlite>=0.20,<0.21",
+     "asyncpg>=0.29,<0.30",
++    "prometheus-client>=0.21,<0.30",
+ ]
+ 
+ [dependency-groups]
+diff --git a/exercise_7/src/news_pipeline/config.py b/exercise_7/src/news_pipeline/config.py
+index 96f8f55..e656f9a 100644
+--- a/exercise_7/src/news_pipeline/config.py
++++ b/exercise_7/src/news_pipeline/config.py
+@@ -70,6 +70,7 @@ class Settings(BaseSettings):
+         return {lang.strip().lower(): model.strip() for lang, model in pairs if model.strip()}
+ 
+     worker_max_retries: int = 3
++    worker_metrics_port: int = 9100
+ 
+     # --- Shared ---
+     startup_retry_attempts: int = 10
+diff --git a/exercise_7/src/news_pipeline/monitor/AGENTS.md b/exercise_7/src/news_pipeline/monitor/AGENTS.md
+index 7df16ca..ca3a322 100644
+--- a/exercise_7/src/news_pipeline/monitor/AGENTS.md
++++ b/exercise_7/src/news_pipeline/monitor/AGENTS.md
+@@ -8,11 +8,12 @@ Must not import anything from `news_pipeline.worker`.
+ 
+ | File | Role |
+ |------|------|
+-| `app.py` | FastAPI app + `lifespan`: connects broker (with startup retry), declares queue, opens `SeenStore` and `httpx` client, starts `_scheduler_loop`. Endpoints `GET /health`, `POST /refresh`. `run_poll` holds `app.state.poll_lock`. |
+-| `poller.py` | `poll_all_feeds`: fetch all feeds concurrently, filter by in-batch set + `SeenStore`, publish, mark seen for confirmed items, return confirmed count. |
++| `app.py` | FastAPI app + `lifespan`: connects broker (with startup retry), declares queue, opens `SeenStore` and `httpx` client, starts `_scheduler_loop`. Endpoints `GET /health`, `GET /metrics`, `POST /refresh`. `run_poll(app, trigger)` holds `app.state.poll_lock` and records poll metrics. |
++| `poller.py` | `poll_all_feeds`: fetch all feeds concurrently, filter by in-batch set + `SeenStore`, publish, mark seen for confirmed items, return confirmed count; records per-feed fetch/item metrics. |
+ | `feeds.py` | `fetch_feed` (httpx, raises `FeedFetchError`), `parse_feed` (feedparser -> `NewsItem`), `strip_html`, `normalize_whitespace`, `source_from_url` (`www.ria.ru` -> `ria_ru`), `iter_feed_urls`. |
+ | `dedup.py` | `SeenStore`: SQLite (aiosqlite) table `seen_links(source, link)` PK, file `DEDUP_DB_PATH` on volume `monitor_dedup`. |
+ | `publisher.py` | `declare_news_queue`, `publish_item` (`persist=True`, `message_id=sha256(link)`), `publish_items` (sequential, returns confirmed). |
++| `metrics.py` | Prometheus registry + monitor metrics: feed fetch outcomes/duration, item stages, feed freshness, poll runs/duration. Exposed at `GET /metrics`. |
+ 
+ ## Local invariants
+ 
+@@ -24,12 +25,15 @@ Must not import anything from `news_pipeline.worker`.
+ - Missing date -> poll time in UTC + warning. Dates are always timezone-aware UTC.
+ - Text falls back content -> summary -> description -> title. No full-article scraping.
+ - Single active replica assumed (local SQLite). Do not scale `monitor` without redesigning dedup.
++- Metrics labels are bounded: `source` comes from `FEED_URLS`; never label by link or title.
++  Instrumentation must not change poll isolation or control flow.
+ 
+ ## Tests
+ 
+ - `tests/test_feeds.py` — parsing, HTML stripping, User-Agent, fetch errors (`httpx.MockTransport`).
+ - `tests/test_monitor.py` — poll/dedup/publish with `TestRabbitBroker`, real temp SQLite,
+-  failed publish not marked seen, persistent JSON, `/health`, `/refresh`, concurrent refreshes.
++  failed publish not marked seen, persistent JSON, `/health`, `/metrics`, `/refresh`, concurrent
++  refreshes, metric deltas for fetch/parse outcomes, item stages and publish failures.
+ - Fixtures with sample RSS: `tests/fixtures.py`.
+ 
+ Run: `uv run pytest tests/test_feeds.py tests/test_monitor.py`.
+diff --git a/exercise_7/src/news_pipeline/monitor/app.py b/exercise_7/src/news_pipeline/monitor/app.py
+index ec81852..374646a 100644
+--- a/exercise_7/src/news_pipeline/monitor/app.py
++++ b/exercise_7/src/news_pipeline/monitor/app.py
+@@ -2,26 +2,31 @@
+ 
+ Endpoints:
+     GET  /health   -> {"status":"ok"}
++    GET  /metrics  -> Prometheus exposition (private registry)
+     POST /refresh  -> polls all feeds, returns {"new_items": N}
+ 
+ A background scheduler polls all feeds once at startup and then every
+ POLL_INTERVAL_SECONDS (300s). A single asyncio.Lock makes polls single-flight:
+ a /refresh that arrives during another poll waits for it to finish and then
+ runs its own poll (which usually finds 0 new items). Manual refreshes never
+-reset or disable the periodic schedule.
++reset or disable the periodic schedule. Polls are labelled by trigger
++("schedule" vs "refresh") in the Prometheus metrics.
+ """
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+ import logging
++import time
+ from contextlib import asynccontextmanager, suppress
+ from typing import AsyncIterator, Dict
+ 
+-from fastapi import FastAPI, Request
++from fastapi import FastAPI, Request, Response
+ from faststream.rabbit import RabbitBroker
++from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+ 
+ from news_pipeline.config import configure_logging, settings
++from news_pipeline.monitor import metrics
+ from news_pipeline.monitor.dedup import SeenStore
+ from news_pipeline.monitor.feeds import make_http_client
+ from news_pipeline.monitor.poller import poll_all_feeds
+@@ -31,15 +36,25 @@ configure_logging()
+ logger = logging.getLogger(__name__)
+ 
+ 
+-async def run_poll(app: FastAPI) -> int:
+-    async with app.state.poll_lock:
+-        return await poll_all_feeds(app.state.broker, app.state.seen_store, app.state.http)
++async def run_poll(app: FastAPI, trigger: str = "schedule") -> int:
++    started = time.perf_counter()
++    outcome = "error"
++    try:
++        async with app.state.poll_lock:
++            new_items = await poll_all_feeds(app.state.broker, app.state.seen_store, app.state.http)
++        outcome = "ok"
++        metrics.LAST_POLL.set(time.time())
++        metrics.LAST_POLL_NEW_ITEMS.set(new_items)
++        return new_items
++    finally:
++        metrics.POLL_DURATION.labels(trigger=trigger).observe(time.perf_counter() - started)
++        metrics.POLLS.labels(trigger=trigger, outcome=outcome).inc()
+ 
+ 
+ async def _scheduler_loop(app: FastAPI) -> None:
+     while True:
+         try:
+-            await run_poll(app)
++            await run_poll(app, "schedule")
+         except Exception:
+             logger.exception("Scheduled poll failed")
+         await asyncio.sleep(settings.poll_interval_seconds)
+@@ -96,6 +111,11 @@ async def health() -> Dict[str, str]:
+     return {"status": "ok"}
+ 
+ 
++@app.get("/metrics", include_in_schema=False)
++async def metrics_endpoint() -> Response:
++    return Response(generate_latest(metrics.REGISTRY), media_type=CONTENT_TYPE_LATEST)
++
++
+ @app.post("/refresh")
+ async def refresh(request: Request) -> Dict[str, int]:
+-    return {"new_items": await run_poll(request.app)}
++    return {"new_items": await run_poll(request.app, "refresh")}
+diff --git a/exercise_7/src/news_pipeline/monitor/metrics.py b/exercise_7/src/news_pipeline/monitor/metrics.py
+new file mode 100644
+index 0000000..485ddee
+--- /dev/null
++++ b/exercise_7/src/news_pipeline/monitor/metrics.py
+@@ -0,0 +1,72 @@
++"""Prometheus metrics for the Monitor.
++
++A private CollectorRegistry keeps the monitor's series separate from the
++worker's (they are separate processes in production and separate modules in
++tests). Labels are deliberately bounded: ``source`` comes from FEED_URLS and
++all other label values are fixed constants. Never label by link or title.
++
++Counter names are declared without the ``_total`` suffix; prometheus_client
++exports them as ``<name>_total``.
++"""
++
++from __future__ import annotations
++
++from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
++
++REGISTRY = CollectorRegistry()
++
++FEED_FETCH = Counter(
++    "monitor_feed_fetch",
++    "Feed fetch attempts by source and outcome",
++    ["source", "outcome"],
++    registry=REGISTRY,
++)
++
++FEED_FETCH_DURATION = Histogram(
++    "monitor_feed_fetch_duration_seconds",
++    "Feed download duration in seconds by source",
++    ["source"],
++    registry=REGISTRY,
++    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20),
++)
++
++FEED_ITEMS = Counter(
++    "monitor_feed_items",
++    "Feed items by source and processing stage",
++    ["source", "stage"],
++    registry=REGISTRY,
++)
++
++LAST_FEED_SUCCESS = Gauge(
++    "monitor_last_feed_success_timestamp_seconds",
++    "Unix time of the last successful fetch+parse per source",
++    ["source"],
++    registry=REGISTRY,
++)
++
++POLLS = Counter(
++    "monitor_polls",
++    "Poll runs by trigger and outcome",
++    ["trigger", "outcome"],
++    registry=REGISTRY,
++)
++
++POLL_DURATION = Histogram(
++    "monitor_poll_duration_seconds",
++    "Poll duration in seconds (includes lock wait for /refresh)",
++    ["trigger"],
++    registry=REGISTRY,
++    buckets=(0.1, 0.5, 1, 2.5, 5, 10, 30, 60),
++)
++
++LAST_POLL = Gauge(
++    "monitor_last_poll_timestamp_seconds",
++    "Unix time of the last successful poll",
++    registry=REGISTRY,
++)
++
++LAST_POLL_NEW_ITEMS = Gauge(
++    "monitor_last_poll_new_items",
++    "Items published in the last successful poll",
++    registry=REGISTRY,
++)
+diff --git a/exercise_7/src/news_pipeline/monitor/poller.py b/exercise_7/src/news_pipeline/monitor/poller.py
+index 85c47a8..a7937a0 100644
+--- a/exercise_7/src/news_pipeline/monitor/poller.py
++++ b/exercise_7/src/news_pipeline/monitor/poller.py
+@@ -9,11 +9,13 @@ from __future__ import annotations
+ 
+ import asyncio
+ import logging
++import time
+ from typing import List
+ 
+ import httpx
+ from faststream.rabbit import RabbitBroker
+ 
++from news_pipeline.monitor import metrics
+ from news_pipeline.monitor.dedup import SeenStore
+ from news_pipeline.monitor.feeds import fetch_feed, iter_feed_urls, parse_feed
+ from news_pipeline.monitor.publisher import declare_news_queue, publish_items
+@@ -23,12 +25,26 @@ logger = logging.getLogger(__name__)
+ 
+ 
+ async def _load_feed(client: httpx.AsyncClient, url: str, source: str) -> List[NewsItem]:
++    started = time.perf_counter()
+     try:
+         content = await fetch_feed(client, url)
+-        return parse_feed(content, url, source)
+     except Exception as exc:
++        metrics.FEED_FETCH.labels(source=source, outcome="fetch_error").inc()
+         logger.error("Feed source=%s url=%s failed: %s", source, url, exc)
+         return []
++    finally:
++        metrics.FEED_FETCH_DURATION.labels(source=source).observe(time.perf_counter() - started)
++
++    try:
++        items = parse_feed(content, url, source)
++    except Exception as exc:
++        metrics.FEED_FETCH.labels(source=source, outcome="parse_error").inc()
++        logger.error("Feed source=%s url=%s failed to parse: %s", source, url, exc)
++        return []
++
++    metrics.FEED_FETCH.labels(source=source, outcome="ok").inc()
++    metrics.LAST_FEED_SUCCESS.labels(source=source).set(time.time())
++    return items
+ 
+ 
+ async def poll_all_feeds(
+@@ -48,20 +64,31 @@ async def poll_all_feeds(
+ 
+     total_published = 0
+     for (_url, source), items in zip(feeds, results, strict=True):
++        metrics.FEED_ITEMS.labels(source=source, stage="parsed").inc(len(items))
+         new_items: List[NewsItem] = []
+         batch_links: set[str] = set()
++        skipped = 0
+         for item in items:
+             link = str(item.link)
+             if link in batch_links or await seen_store.is_seen(source, link):
++                skipped += 1
+                 continue
+             batch_links.add(link)
+             new_items.append(item)
++        metrics.FEED_ITEMS.labels(source=source, stage="skipped").inc(skipped)
++        metrics.FEED_ITEMS.labels(source=source, stage="new").inc(len(new_items))
+ 
+         if not new_items:
++            metrics.FEED_ITEMS.labels(source=source, stage="published").inc(0)
++            metrics.FEED_ITEMS.labels(source=source, stage="publish_failed").inc(0)
+             logger.info("Feed source=%s: no new items", source)
+             continue
+ 
+         confirmed = await publish_items(broker, new_items)
++        metrics.FEED_ITEMS.labels(source=source, stage="published").inc(len(confirmed))
++        metrics.FEED_ITEMS.labels(source=source, stage="publish_failed").inc(
++            len(new_items) - len(confirmed)
++        )
+         for item in confirmed:
+             try:
+                 await seen_store.mark_seen(source, str(item.link))
+diff --git a/exercise_7/src/news_pipeline/worker/AGENTS.md b/exercise_7/src/news_pipeline/worker/AGENTS.md
+index b08a9c8..6d92b47 100644
+--- a/exercise_7/src/news_pipeline/worker/AGENTS.md
++++ b/exercise_7/src/news_pipeline/worker/AGENTS.md
+@@ -10,9 +10,10 @@ Must not import anything from `news_pipeline.monitor`.
+ 
+ | File | Role |
+ |------|------|
+-| `app.py` | `RabbitBroker` + `FastStream` app. `on_startup`: build `NERProcessor` from settings and `load()` it in a thread, create asyncpg pool with retry, build `NewsRepository`. Middleware `reject_invalid_payload`. Subscriber `handle_news` -> `process_news` (logs `language` and `model`). |
++| `app.py` | `RabbitBroker` + `FastStream` app. `on_startup`: start the metrics exporter, build `NERProcessor` from settings and `load()` it in a thread, create asyncpg pool with retry, build `NewsRepository`. Middleware `reject_invalid_payload`. Subscriber `handle_news` -> `process_news` (logs `language` and `model`). |
+ | `ner.py` | `make_langid_detector` (`py3langid`), `NERProcessor.detect` (errors -> `"und"`), `NERProcessor.choose_model` (lang -> model, else fallback), `normalize_label` (`LABEL_MAP`), `extract_sync` -> `NerResult(language, model, entities)`; `extract` wraps it in `asyncio.to_thread`. |
+ | `repository.py` | `NewsRepository.insert_news_and_entities`: one transaction, `INSERT ... ON CONFLICT (link) DO NOTHING RETURNING id`, then `executemany` into `entities`. Returns `False` on replay. |
++| `metrics.py` | Prometheus registry + worker metrics (outcomes, in-flight, NER/DB duration, entities, language/model) and the HTTP exporter on `WORKER_METRICS_PORT` (9100). |
+ 
+ ## Multilingual NER
+ 
+@@ -59,6 +60,11 @@ How to add a language (e.g. German, `de_core_news_sm`):
+ No DLQ: rejected messages are logged and dropped. The retry counter is in memory and keyed by
+ `message_id` (`sha256(link)`, set by the monitor).
+ 
++`worker_messages_total{outcome}` counts **attempts**, not final messages: a transient DB error
++increments `db_error` on every redelivery. Instrumentation wraps the existing paths and must not
++change ack/reject/requeue behaviour. Labels are bounded (`outcome`, configured `model`, detector
++`language`); never label by link, title or the message `source`.
++
+ ## Rules
+ 
+ - Keep news row + entities in the same transaction; never write entities for a replayed link.
+@@ -74,7 +80,8 @@ No DLQ: rejected messages are logged and dropped. The retry counter is in memory
+     low confidence -> fallback), detector error -> fallback, label normalization, aggregation,
+     whitespace, truncation, empty input;
+   - real models (`importorskip`): ru, en and de -> `xx_ent_wiki_sm`;
+-  - `process_news` ack paths and the subscriber via `TestRabbitBroker`.
++  - `process_news` ack paths and the subscriber via `TestRabbitBroker`;
++  - metric deltas for stored / duplicate / ner_error / db_error / invalid and the exporter endpoint.
+ - `tests/test_repository.py` — `FakePool` unit tests; real Postgres tests run only with
+   `TEST_DATABASE_URL` (replay idempotency, rollback on entity failure).
+ 
+diff --git a/exercise_7/src/news_pipeline/worker/app.py b/exercise_7/src/news_pipeline/worker/app.py
+index 4993ffe..8aea45f 100644
+--- a/exercise_7/src/news_pipeline/worker/app.py
++++ b/exercise_7/src/news_pipeline/worker/app.py
+@@ -29,6 +29,7 @@ from pydantic import ValidationError
+ from news_pipeline.config import configure_logging, settings
+ from news_pipeline.schemas import NewsItem
+ from news_pipeline.transport import news_queue
++from news_pipeline.worker import metrics
+ from news_pipeline.worker.ner import NERProcessor
+ from news_pipeline.worker.repository import NewsRepository
+ 
+@@ -41,6 +42,7 @@ class WorkerState:
+     ner: Optional[NERProcessor] = None
+     pool: Optional[asyncpg.Pool] = None
+     repo: Optional[NewsRepository] = None
++    metrics_exporter: Optional[metrics.Exporter] = None
+ 
+ 
+ state = WorkerState()
+@@ -51,6 +53,7 @@ app = FastStream(broker)
+ 
+ @app.on_startup
+ async def startup() -> None:
++    state.metrics_exporter = metrics.start_exporter(settings.worker_metrics_port)
+     ner = NERProcessor(
+         settings.ner_model_map,
+         settings.ner_fallback_model,
+@@ -66,6 +69,8 @@ async def startup() -> None:
+ 
+ @app.on_shutdown
+ async def shutdown() -> None:
++    metrics.stop_exporter(state.metrics_exporter)
++    state.metrics_exporter = None
+     if state.pool is not None:
+         await state.pool.close()
+         logger.info("PostgreSQL pool closed")
+@@ -104,35 +109,51 @@ async def reject_invalid_payload(
+     try:
+         return await call_next(msg)
+     except ValidationError as exc:
++        metrics.MESSAGES.labels(outcome="invalid").inc()
+         logger.error("Rejecting invalid message message_id=%s: %s", msg.message_id, exc)
+         raise RejectMessage() from exc
+ 
+ 
+ async def process_news(item: NewsItem, ner: NERProcessor, repo: NewsRepository) -> bool:
++    metrics.IN_FLIGHT.inc()
+     try:
+-        result = await ner.extract(item.title, item.text)
+-    except Exception as exc:
+-        logger.exception("NER failed for link=%s; rejecting message", item.link)
+-        raise RejectMessage() from exc
++        try:
++            with metrics.NER_DURATION.time():
++                result = await ner.extract(item.title, item.text)
++        except Exception as exc:
++            metrics.MESSAGES.labels(outcome="ner_error").inc()
++            logger.exception("NER failed for link=%s; rejecting message", item.link)
++            raise RejectMessage() from exc
+ 
+-    try:
+-        inserted = await repo.insert_news_and_entities(item, result.entities)
+-    except Exception:
+-        logger.exception("Database write failed for link=%s; will be redelivered", item.link)
+-        raise
+-
+-    if inserted:
+-        logger.info(
+-            "Stored link=%s source=%s language=%s model=%s entities=%d",
+-            item.link,
+-            item.source,
+-            result.language,
+-            result.model,
+-            len(result.entities),
+-        )
+-    else:
+-        logger.info("Duplicate link=%s ignored (idempotent replay)", item.link)
+-    return inserted
++        if result.model:
++            metrics.NER_MODEL.labels(model=result.model).inc()
++            metrics.NER_LANGUAGE.labels(language=result.language).inc()
++
++        try:
++            with metrics.DB_DURATION.time():
++                inserted = await repo.insert_news_and_entities(item, result.entities)
++        except Exception:
++            metrics.MESSAGES.labels(outcome="db_error").inc()
++            logger.exception("Database write failed for link=%s; will be redelivered", item.link)
++            raise
++
++        if inserted:
++            metrics.MESSAGES.labels(outcome="stored").inc()
++            metrics.ENTITIES.observe(len(result.entities))
++            logger.info(
++                "Stored link=%s source=%s language=%s model=%s entities=%d",
++                item.link,
++                item.source,
++                result.language,
++                result.model,
++                len(result.entities),
++            )
++        else:
++            metrics.MESSAGES.labels(outcome="duplicate").inc()
++            logger.info("Duplicate link=%s ignored (idempotent replay)", item.link)
++        return inserted
++    finally:
++        metrics.IN_FLIGHT.dec()
+ 
+ 
+ @broker.subscriber(
+diff --git a/exercise_7/src/news_pipeline/worker/metrics.py b/exercise_7/src/news_pipeline/worker/metrics.py
+new file mode 100644
+index 0000000..acfc95b
+--- /dev/null
++++ b/exercise_7/src/news_pipeline/worker/metrics.py
+@@ -0,0 +1,102 @@
++"""Prometheus metrics for the Worker.
++
++A private CollectorRegistry keeps the worker's series separate from the
++monitor's. Labels are bounded: ``model`` comes from the configured NER model
++map, ``language`` from the detector's fixed language set, and ``outcome`` is a
++code constant. Never label by link, title or the message ``source`` (it comes
++from the payload and is unbounded).
++
++``worker_messages_total`` counts processing *attempts*: a transient DB failure
++increments ``outcome="db_error"`` on every redelivery, and the message may
++still be stored later. Counter names are declared without the ``_total``
++suffix; prometheus_client exports them as ``<name>_total``.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, Optional, Tuple
++
++from prometheus_client import (
++    CollectorRegistry,
++    Counter,
++    Gauge,
++    Histogram,
++    start_http_server,
++)
++
++logger = logging.getLogger(__name__)
++
++REGISTRY = CollectorRegistry()
++
++MESSAGES = Counter(
++    "worker_messages",
++    "Message processing attempts by outcome (attempts, not final messages)",
++    ["outcome"],
++    registry=REGISTRY,
++)
++
++IN_FLIGHT = Gauge(
++    "worker_messages_in_flight",
++    "Messages currently being processed",
++    registry=REGISTRY,
++)
++
++NER_DURATION = Histogram(
++    "worker_ner_duration_seconds",
++    "Language detection + NER duration in seconds",
++    registry=REGISTRY,
++    buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
++)
++
++DB_DURATION = Histogram(
++    "worker_db_duration_seconds",
++    "PostgreSQL write duration in seconds",
++    registry=REGISTRY,
++    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5),
++)
++
++ENTITIES = Histogram(
++    "worker_entities_per_news",
++    "Entities stored per newly inserted news item",
++    registry=REGISTRY,
++    buckets=(0, 1, 2, 3, 5, 8, 13, 21, 50),
++)
++
++NER_MODEL = Counter(
++    "worker_ner_model",
++    "NER model chosen per processed message",
++    ["model"],
++    registry=REGISTRY,
++)
++
++NER_LANGUAGE = Counter(
++    "worker_ner_language",
++    "Detected article language per processed message",
++    ["language"],
++    registry=REGISTRY,
++)
++
++# prometheus_client returns (server, thread).
++Exporter = Tuple[Any, Any]
++
++
++def start_exporter(port: int) -> Optional[Exporter]:
++    """Start the metrics HTTP server; a bind failure must not stop ingestion."""
++    try:
++        server, thread = start_http_server(port, registry=REGISTRY)
++    except OSError:
++        logger.exception("Metrics exporter could not bind :%d; continuing without it", port)
++        return None
++    logger.info("Worker metrics exporter listening on :%d/metrics", port)
++    return server, thread
++
++
++def stop_exporter(exporter: Optional[Exporter]) -> None:
++    """Stop the exporter started by :func:`start_exporter`, if any."""
++    if exporter is None:
++        return
++    server, thread = exporter
++    server.shutdown()
++    server.server_close()
++    thread.join(timeout=1)
+diff --git a/exercise_7/tests/test_monitor.py b/exercise_7/tests/test_monitor.py
+index 79a0f56..11a5d77 100644
+--- a/exercise_7/tests/test_monitor.py
++++ b/exercise_7/tests/test_monitor.py
+@@ -16,7 +16,8 @@ from faststream.rabbit import RabbitBroker, TestRabbitBroker
+ 
+ from news_pipeline.config import settings
+ from news_pipeline.monitor import app as monitor_app
+-from news_pipeline.monitor import publisher
++from news_pipeline.monitor import metrics as monitor_metrics
++from news_pipeline.monitor import poller, publisher
+ from news_pipeline.monitor.dedup import SeenStore
+ from news_pipeline.monitor.poller import poll_all_feeds
+ from news_pipeline.schemas import NewsItem
+@@ -30,6 +31,11 @@ FEEDS = {
+ }
+ 
+ 
++def metric(name: str, **labels: str) -> float:
++    """Current value of a monitor sample (module-level counters accumulate)."""
++    return monitor_metrics.REGISTRY.get_sample_value(name, labels) or 0.0
++
++
+ @dataclass
+ class MonitorEnv:
+     broker: RabbitBroker
+@@ -189,3 +195,108 @@ async def test_concurrent_refreshes_are_serialized(api, monkeypatch):
+ 
+     assert max_active == 1
+     assert sorted(r.json()["new_items"] for r in responses) == [0, 0, 3]
++
++
++async def test_metrics_count_feed_fetch_outcomes(env):
++    ok_before = metric("monitor_feed_fetch_total", source="ria_test", outcome="ok")
++    error_before = metric("monitor_feed_fetch_total", source="tass_test", outcome="fetch_error")
++    env.feeds.pop("https://tass.test/rss")
++
++    assert await env.poll() == 2
++
++    assert metric("monitor_feed_fetch_total", source="ria_test", outcome="ok") - ok_before == 1
++    assert (
++        metric("monitor_feed_fetch_total", source="tass_test", outcome="fetch_error") - error_before
++        == 1
++    )
++    assert metric("monitor_last_feed_success_timestamp_seconds", source="ria_test") > 0
++
++
++async def test_metrics_count_parse_errors(env, monkeypatch):
++    def broken_parse(*args, **kwargs):
++        raise ValueError("malformed feed")
++
++    monkeypatch.setattr(poller, "parse_feed", broken_parse)
++    sources = ("ria_test", "tass_test", "kommersant_test")
++    before = {
++        source: metric("monitor_feed_fetch_total", source=source, outcome="parse_error")
++        for source in sources
++    }
++    ok_before = metric("monitor_feed_fetch_total", source="ria_test", outcome="ok")
++
++    assert await env.poll() == 0
++
++    for source in sources:
++        assert (
++            metric("monitor_feed_fetch_total", source=source, outcome="parse_error")
++            - before[source]
++            == 1
++        )
++    assert metric("monitor_feed_fetch_total", source="ria_test", outcome="ok") - ok_before == 0
++
++
++async def test_metrics_count_item_stages(env):
++    before = {
++        stage: metric("monitor_feed_items_total", source="ria_test", stage=stage)
++        for stage in ("parsed", "skipped", "new", "published", "publish_failed")
++    }
++
++    assert await env.poll() == 3
++
++    deltas = {
++        stage: metric("monitor_feed_items_total", source="ria_test", stage=stage) - value
++        for stage, value in before.items()
++    }
++    assert deltas == {
++        "parsed": 1,
++        "skipped": 0,
++        "new": 1,
++        "published": 1,
++        "publish_failed": 0,
++    }
++
++
++async def test_metrics_count_publish_failures(env, monkeypatch):
++    real_publish = publisher.publish_item
++    failed_before = metric("monitor_feed_items_total", source="tass_test", stage="publish_failed")
++    published_before = metric("monitor_feed_items_total", source="tass_test", stage="published")
++
++    async def flaky_publish(broker, item):
++        if "tass" in str(item.link):
++            raise ConnectionError("broker unavailable")
++        await real_publish(broker, item)
++
++    monkeypatch.setattr(publisher, "publish_item", flaky_publish)
++
++    assert await env.poll() == 2
++    assert (
++        metric("monitor_feed_items_total", source="tass_test", stage="publish_failed")
++        - failed_before
++        == 1
++    )
++    assert (
++        metric("monitor_feed_items_total", source="tass_test", stage="published") - published_before
++        == 0
++    )
++
++
++async def test_metrics_endpoint(api):
++    response = await api.get("/metrics")
++
++    assert response.status_code == 200
++    assert response.headers["content-type"].startswith("text/plain")
++    assert "monitor_feed_fetch_total" in response.text
++    assert "monitor_poll_duration_seconds" in response.text
++
++
++async def test_metrics_count_poll_trigger(api):
++    polls_before = metric("monitor_polls_total", trigger="refresh", outcome="ok")
++    durations_before = metric("monitor_poll_duration_seconds_count", trigger="refresh")
++
++    response = await api.post("/refresh")
++
++    assert response.json() == {"new_items": 3}
++    assert metric("monitor_polls_total", trigger="refresh", outcome="ok") - polls_before == 1
++    assert metric("monitor_poll_duration_seconds_count", trigger="refresh") - durations_before == 1
++    assert metric("monitor_last_poll_new_items") == 3
++    assert metric("monitor_last_poll_timestamp_seconds") > 0
+diff --git a/exercise_7/tests/test_worker.py b/exercise_7/tests/test_worker.py
+index f3d3054..8d838be 100644
+--- a/exercise_7/tests/test_worker.py
++++ b/exercise_7/tests/test_worker.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime, timezone
++from urllib.request import urlopen
+ 
+ import pytest
+ from faststream.exceptions import RejectMessage
+@@ -13,9 +14,15 @@ from pydantic import ValidationError
+ from news_pipeline.schemas import NewsItem
+ from news_pipeline.transport import news_queue
+ from news_pipeline.worker import app as worker_app
++from news_pipeline.worker import metrics as worker_metrics
+ from news_pipeline.worker.ner import NERProcessor, normalize_label
+ 
+ 
++def metric(name: str, **labels: str) -> float:
++    """Current value of a worker sample (module-level counters accumulate)."""
++    return worker_metrics.REGISTRY.get_sample_value(name, labels) or 0.0
++
++
+ class FakeEntity:
+     def __init__(self, text: str, label: str) -> None:
+         self.text = text
+@@ -53,15 +60,16 @@ class FakeNlp:
+ 
+ 
+ class FakeRepo:
+-    def __init__(self, error: Exception | None = None) -> None:
++    def __init__(self, error: Exception | None = None, inserted: bool = True) -> None:
+         self.error = error
++        self.inserted = inserted
+         self.calls: list[tuple[NewsItem, list]] = []
+ 
+     async def insert_news_and_entities(self, item, entities) -> bool:
+         self.calls.append((item, entities))
+         if self.error:
+             raise self.error
+-        return True
++        return self.inserted
+ 
+ 
+ MODELS = {"ru": "ru-fake", "en": "en-fake"}
+@@ -284,6 +292,7 @@ async def test_subscriber_consumes_typed_message(worker_broker, news_item):
+ async def test_subscriber_rejects_invalid_payload(worker_broker, monkeypatch):
+     broker, repo = worker_broker
+     rejected: list[str] = []
++    invalid_before = metric("worker_messages_total", outcome="invalid")
+ 
+     async def record_reject(self, **kwargs):
+         rejected.append(self.message_id)
+@@ -296,3 +305,71 @@ async def test_subscriber_rejects_invalid_payload(worker_broker, monkeypatch):
+     )
+     assert rejected == ["bad-1"]
+     assert repo.calls == []
++    assert metric("worker_messages_total", outcome="invalid") - invalid_before == 1
++
++
++async def test_metrics_count_stored_message(news_item):
++    stored_before = metric("worker_messages_total", outcome="stored")
++    ner_before = metric("worker_ner_duration_seconds_count")
++    db_before = metric("worker_db_duration_seconds_count")
++    entities_before = metric("worker_entities_per_news_count")
++
++    assert await worker_app.process_news(news_item, make_ner(), FakeRepo()) is True
++
++    assert metric("worker_messages_total", outcome="stored") - stored_before == 1
++    assert metric("worker_ner_duration_seconds_count") - ner_before == 1
++    assert metric("worker_db_duration_seconds_count") - db_before == 1
++    assert metric("worker_entities_per_news_count") - entities_before == 1
++    assert metric("worker_ner_model_total", model="ru-fake") > 0
++    assert metric("worker_ner_language_total", language="ru") > 0
++    assert metric("worker_messages_in_flight") == 0
++
++
++async def test_metrics_count_duplicate_message(news_item):
++    duplicate_before = metric("worker_messages_total", outcome="duplicate")
++    entities_before = metric("worker_entities_per_news_count")
++
++    assert await worker_app.process_news(news_item, make_ner(), FakeRepo(inserted=False)) is False
++
++    assert metric("worker_messages_total", outcome="duplicate") - duplicate_before == 1
++    assert metric("worker_entities_per_news_count") - entities_before == 0
++
++
++async def test_metrics_count_ner_error(news_item):
++    class BrokenNlp:
++        def __call__(self, text):
++            raise RuntimeError("model crashed")
++
++    ner_error_before = metric("worker_messages_total", outcome="ner_error")
++    db_before = metric("worker_db_duration_seconds_count")
++
++    with pytest.raises(RejectMessage):
++        await worker_app.process_news(news_item, make_ner(BrokenNlp()), FakeRepo())
++
++    assert metric("worker_messages_total", outcome="ner_error") - ner_error_before == 1
++    assert metric("worker_db_duration_seconds_count") - db_before == 0
++    assert metric("worker_messages_in_flight") == 0
++
++
++async def test_metrics_count_db_error(news_item):
++    db_error_before = metric("worker_messages_total", outcome="db_error")
++
++    with pytest.raises(ConnectionError):
++        await worker_app.process_news(news_item, make_ner(), FakeRepo(error=ConnectionError("db")))
++
++    assert metric("worker_messages_total", outcome="db_error") - db_error_before == 1
++    assert metric("worker_messages_in_flight") == 0
++
++
++def test_metrics_exporter_serves_metrics():
++    exporter = worker_metrics.start_exporter(0)
++    assert exporter is not None
++    server, _ = exporter
++    try:
++        port = server.server_address[1]
++        with urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
++            body = response.read().decode()
++        assert response.status == 200
++        assert "worker_messages_total" in body
++    finally:
++        worker_metrics.stop_exporter(exporter)
+diff --git a/exercise_7/uv.lock b/exercise_7/uv.lock
+index e261433..bf8e498 100644
+--- a/exercise_7/uv.lock
++++ b/exercise_7/uv.lock
+@@ -510,6 +510,7 @@ dependencies = [
+     { name = "faststream", extra = ["cli", "rabbit"] },
+     { name = "feedparser" },
+     { name = "httpx" },
++    { name = "prometheus-client" },
+     { name = "pydantic" },
+     { name = "pydantic-settings" },
+     { name = "uvicorn", extra = ["standard"] },
+@@ -538,6 +539,7 @@ requires-dist = [
+     { name = "faststream", extras = ["rabbit", "cli"], specifier = ">=0.5.48,<0.6" },
+     { name = "feedparser", specifier = ">=6.0,<7.0" },
+     { name = "httpx", specifier = ">=0.27,<0.28" },
++    { name = "prometheus-client", specifier = ">=0.21,<0.30" },
+     { name = "pydantic", specifier = ">=2.9,<3.0" },
+     { name = "pydantic-settings", specifier = ">=2.3,<3.0" },
+     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32,<0.33" },
+@@ -621,6 +623,15 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/fc/7b/a3e3043ab61507b9e826abeecb049c76124f8dd43aa10e29e71eb194390e/preshed-3.0.15-cp312-cp312-win_arm64.whl", hash = "sha256:08f6d9fdd2da51dc2cfe259bd6d5a58c4b0f5fb891743a552013e6245ab288d3", size = 123493, upload-time = "2026-10-25T23:02:44.114Z" },
+ ]
+ 
++[[package]]
++name = "prometheus-client"
++version = "0.26.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/52/73/f1334c29c2af4cd9dba6c7817e61b611bd0215e2eb5565c6064a4de18802/prometheus_client-0.26.0.tar.gz", hash = "sha256:04a91bcf94e2cf74a44a1a874d651a2e853ed354b6e822f3b7487751465d5c2b", size = 92910, upload-time = "2026-07-24T19:36:41.893Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/eb/a3/b69efbf4143b5b9859b977770bbbabcc2796b702fa69dc40271e45cd5a56/prometheus_client-0.26.0-py3-none-any.whl", hash = "sha256:fa93d06737aa02bacd05794768508bb97d2fbee28cb3bca04eaae92f0ca953d6", size = 64494, upload-time = "2026-07-24T19:36:40.854Z" },
++]
++
+ [[package]]
+ name = "propcache"
+ version = "0.5.4"
