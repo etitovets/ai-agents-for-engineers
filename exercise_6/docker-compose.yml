@@ -13,8 +13,8 @@ services:
 
     volumes:
       - ./repository:/workspace
-      - opencode-data:/Users/evgenijtitovec/.local/share/opencode
-      - ./opencode-config:/Users/evgenijtitovec/.config/opencode
+      - opencode-data:/root/.local/share/opencode
+      - ./opencode-config:/root/.config/opencode
 
     command:
       - serve
